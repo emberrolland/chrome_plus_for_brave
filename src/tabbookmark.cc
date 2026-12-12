@@ -212,31 +212,28 @@ bool HandleMouseWheel(LPARAM lParam, const MOUSEHOOKSTRUCT* pmouse) {
     return false;
   }
 
-  HWND hwnd = GetFocus();
   const auto* pwheel = reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lParam);
   const int delta = GET_WHEEL_DELTA_WPARAM(pwheel->mouseData);
+  if (delta == 0) {
+    return false;
+  }
 
-  auto switch_tabs = [&]() {
-    hwnd = GetTopWnd(hwnd);
-    if (delta > 0) {
-      ExecuteCommand(IDC_SELECT_PREVIOUS_TAB, hwnd);
-    } else {
-      ExecuteCommand(IDC_SELECT_NEXT_TAB, hwnd);
-    }
-    return true;
-  };
-
-  // If it is used to switch tabs when the right button is held.
+  HWND hwnd = nullptr;
   if (config.IsWheelTabWhenPressRightButton() && IsKeyPressed(VK_RBUTTON)) {
-    return switch_tabs();
+    hwnd = GetTopWnd(GetFocus());
+  } else if (config.IsWheelTab()) {
+    // Windows can route a wheel tick to a window without keyboard focus.
+    hwnd = GetTabBarWindowAt(pmouse->pt);
+    if (!hwnd) {
+      return false;
+    }
+  } else {
+    return false;
   }
 
-  // If the mouse wheel is used to switch tabs when the mouse is on the tab bar.
-  if (config.IsWheelTab() && IsOnTabBar(pmouse->pt)) {
-    return switch_tabs();
-  }
-
-  return false;
+  ExecuteCommand(delta > 0 ? IDC_SELECT_PREVIOUS_TAB : IDC_SELECT_NEXT_TAB,
+                 hwnd);
+  return true;
 }
 
 // Double-click to close tab.

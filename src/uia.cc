@@ -78,6 +78,9 @@ struct TabUiCache {
   // control view hides the tab strip region there).
   ComPtr<IUIAutomationElement> region;
   TabContainer container;
+  // Brave's outer strip is sufficient for wheel hit tests, even when its
+  // individual tabs aren't exposed in the control view.
+  ComPtr<IUIAutomationElement> brave_wheel_region;
 };
 
 // TODO: Evaluate `IUIAutomationCacheRequest` and `BuildCache` for tab
@@ -325,7 +328,7 @@ ComPtr<IUIAutomationElement> FindBrowserViewFromTopChrome(
 
   constexpr int kMaxAncestorDepth = 12;
   for (int depth = 0; element && depth < kMaxAncestorDepth; ++depth) {
-    if (HasClassName(element, {L"BrowserView"})) {
+    if (HasClassName(element, {L"BrowserView", L"BraveBrowserView"})) {
       return element;
     }
 
@@ -688,7 +691,8 @@ ComPtr<IUIAutomationElement> FindTabStripRegion(
     const ComPtr<IUIAutomationElement>& anchor) {
   return FindShallowDescendantByClasses(
       session.control_view_walker.Get(), anchor,
-      {L"HorizontalTabStripRegionViewOld", L"VerticalTabStripRegionView"},
+      {L"HorizontalTabStripRegionViewOld", L"VerticalTabStripRegionView",
+       L"BraveHorizontalTabStripRegionView", L"BraveVerticalTabStripContainerView"},
       /*max_visited=*/256);
 }
 
@@ -736,6 +740,13 @@ TabUiCache* ResolveTabUi(UiaSession* session, HWND hwnd) {
   }
 
   if (region) {
+    // The vertical strip wraps the horizontal strip. The breadth-first
+    // lookup picks the outer view, including the space below the last tab.
+    if (HasClassName(region, {L"BraveHorizontalTabStripRegionView",
+                              L"BraveVerticalTabStripContainerView"})) {
+      cache.brave_wheel_region = region;
+      return nullptr;
+    }
     const bool vertical = HasClassName(region, {L"VerticalTabStripRegionView"});
     if (auto container = FindTabContainerInRegion(*session, region, vertical)) {
       cache.region = region;
@@ -1228,23 +1239,26 @@ std::optional<int> FindTabCount(HWND hwnd) {
 // accessibility on. A rectangle test against the cached tab strip region
 // covers the same UI (tabs, new-tab button, grab handle, vertical strip) with
 // no per-tick tree access at all.
-bool IsOnTabBar(POINT pt) {
+HWND GetTabBarWindowAt(POINT pt) {
   UiaSession* session = GetUiaSession();
   if (!session) {
-    return false;
+    return nullptr;
   }
 
   const HWND root = GetChromeRootWindowAt(pt);
   if (!root) {
-    return false;
+    return nullptr;
   }
 
   RECT region_rect;
-  if (!GetValidatedTabUi(session, root, &region_rect)) {
-    return false;
+  if (GetValidatedTabUi(session, root, &region_rect)) {
+    return PtInRect(&region_rect, pt) ? root : nullptr;
   }
 
-  return PtInRect(&region_rect, pt) != FALSE;
+  // Read live bounds even during the lookup retry interval. A hidden Brave
+  // sidebar has an empty rectangle until it expands over the page on hover.
+  const auto& region = session->tab_ui_cache.brave_wheel_region;
+  return region && ContainsPoint(region, pt) ? root : nullptr;
 }
 
 bool IsOnBookmark(POINT pt) {
