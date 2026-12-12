@@ -280,6 +280,18 @@ void InitTranslateKey() {
 
 }  // namespace
 
+bool IsShortcutMapped(UINT key, UINT modifiers) {
+  if (translate_key.vk == key && translate_key.modifiers == modifiers) {
+    return true;
+  }
+  for (const auto& mapping : key_mappings) {
+    if (mapping.source_vk == key && mapping.source_modifiers == modifiers) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void KeyMapping() {
   InitKeyMapping();
   InitTranslateKey();

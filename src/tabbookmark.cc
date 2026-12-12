@@ -4,9 +4,11 @@
 
 #include <cstdlib>
 #include <optional>
+#include <utility>
 
 #include "config.h"
 #include "inputhook.h"
+#include "keymapping.h"
 #include "uia.h"
 #include "utils.h"
 
@@ -336,6 +338,57 @@ bool HandleDrag(const MOUSEHOOKSTRUCT* pmouse) {
   return is_drag;
 }
 
+bool OpenOmniboxSelection(int mode, HWND window) {
+  if (config.IsNewTabDisable() &&
+      IsOnNewTab(window, config.GetDisableTabNames())) {
+    return false;
+  }
+  if (!window || GetForegroundWindow() != window) {
+    return false;
+  }
+  if (mode == 1) {
+    return SendKey({VK_MENU, VK_RETURN});
+  }
+  return mode == 2 && SendKey({VK_SHIFT, VK_MENU, VK_RETURN});
+}
+
+bool HasClickModifier() {
+  return IsKeyPressed(VK_CONTROL) || IsKeyPressed(VK_SHIFT) ||
+         IsKeyPressed(VK_MENU) || IsKeyPressed(VK_LWIN) ||
+         IsKeyPressed(VK_RWIN);
+}
+
+// nullopt lets other handlers try the click. A click inside the popup must
+// never fall through to a bookmark that happens to be behind the popup.
+std::optional<bool> HandleOmniboxClick(const MOUSEHOOKSTRUCT* mouse,
+                                       HWND down_window) {
+  if (!down_window || GetCapture() != down_window ||
+      GetFocus() != down_window || GetForegroundWindow() != down_window ||
+      !IsOmniboxFocused()) {
+    return std::nullopt;
+  }
+
+  const auto hit =
+      HitTestOmniboxClick(down_window, lbutton_down_point, mouse->pt);
+  if (hit == OmniboxClick::kOutside) {
+    return std::nullopt;
+  }
+  // A mapped Alt+Enter could run an unrelated command instead of opening
+  // the suggestion. Leave the original click alone in that case.
+  const int mode = config.GetOpenUrlNewTabMode();
+  const UINT modifiers = mode == 2 ? MOD_SHIFT | MOD_ALT : MOD_ALT;
+  if (hit != OmniboxClick::kSelectedResult || HasClickModifier() ||
+      IsShortcutMapped(VK_RETURN, modifiers) ||
+      !OpenOmniboxSelection(mode, down_window)) {
+    return false;
+  }
+  // The normal WM_LBUTTONUP will not reach the Views mouse handler.
+  if (GetCapture() == down_window) {
+    ReleaseCapture();
+  }
+  return true;
+}
+
 // Open bookmarks in a new tab.
 bool HandleBookmark(const MOUSEHOOKSTRUCT* pmouse) {
   const int mode = config.GetBookmarkNewTabMode();
@@ -371,6 +424,7 @@ bool HandleBookmark(const MOUSEHOOKSTRUCT* pmouse) {
 bool TabBookmarkMouseHandler(WPARAM wParam, LPARAM lParam) {
   PMOUSEHOOKSTRUCT pmouse = reinterpret_cast<PMOUSEHOOKSTRUCT>(lParam);
 
+  static HWND omnibox_down_window = nullptr;
   static bool wheel_tab_ing_with_rbutton = false;
   // Set when a tab-closing handler succeeds. While active, subsequent messages
   // in the same click sequence are swallowed to prevent Windows' consecutive
@@ -399,9 +453,15 @@ bool TabBookmarkMouseHandler(WPARAM wParam, LPARAM lParam) {
       CancelHoverTabTimer();
       closing_tab_by_dblclk = false;
       last_lbutton_down_on_tab = false;
+      omnibox_down_window = nullptr;
       if (wParam == WM_LBUTTONDOWN) {
         // Simply record the position of `LBUTTONDOWN` for drag detection
         lbutton_down_point = pmouse->pt;
+        const int mode = config.GetOpenUrlNewTabMode();
+        if (config.IsOpenUrlNewTabMouse() && (mode == 1 || mode == 2) &&
+            !HasClickModifier()) {
+          omnibox_down_window = GetAncestor(pmouse->hwnd, GA_ROOT);
+        }
         // Gate on the config so clicks pay the UIA hit test only when
         // double-click close can consume the result.
         if (config.IsDoubleClickClose()) {
@@ -420,19 +480,25 @@ bool TabBookmarkMouseHandler(WPARAM wParam, LPARAM lParam) {
       CancelHoverTabTimer();
       closing_tab_by_right = false;
       return false;
-    case WM_LBUTTONUP:
+    case WM_LBUTTONUP: {
+      const HWND down_window = std::exchange(omnibox_down_window, nullptr);
       if (closing_tab_by_dblclk) {
         return true;
       }
       if (HandleDrag(pmouse)) {
         return false;
-      } else if (HandleBookmark(pmouse)) {
+      }
+      if (const auto handled = HandleOmniboxClick(pmouse, down_window)) {
+        return *handled;
+      }
+      if (HandleBookmark(pmouse)) {
         return true;
       } else if (HandleCloseButton(pmouse)) {
         closing_tab_by_dblclk = true;
         return true;
       }
       return false;
+    }
     case WM_NCLBUTTONUP:
       // The trailing UP of a double-click close arrives as an NC message when
       // the close leaves caption area (empty tab strip) under the cursor;
@@ -470,6 +536,7 @@ bool TabBookmarkMouseHandler(WPARAM wParam, LPARAM lParam) {
       }
       return false;
     case WM_LBUTTONDBLCLK:
+      omnibox_down_window = nullptr;
       if (closing_tab_by_dblclk) {
         // Windows generates consecutive WM_LBUTTONDBLCLK for rapid clicks
         // at the same position (no WM_LBUTTONDOWN in between). Swallow
@@ -553,17 +620,7 @@ bool HandleOpenUrlNewTab(WPARAM wParam) {
     return false;
   }
 
-  if (config.IsNewTabDisable() &&
-      IsOnNewTab(GetForegroundWindow(), config.GetDisableTabNames())) {
-    return false;
-  }
-
-  if (mode == 1) {
-    SendKey({VK_MENU, VK_RETURN});
-  } else if (mode == 2) {
-    SendKey({VK_SHIFT, VK_MENU, VK_RETURN});
-  }
-  return true;
+  return OpenOmniboxSelection(mode, GetForegroundWindow());
 }
 
 // Keyboard handler for tab and bookmark operations

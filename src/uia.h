@@ -23,6 +23,10 @@ bool SelectTab(const TabHitResult& hit_result);
 [[nodiscard]] HWND GetTabBarWindowAt(POINT pt);
 [[nodiscard]] bool IsOnBookmark(POINT pt);
 [[nodiscard]] bool IsOmniboxFocused();
+enum class OmniboxClick { kOutside, kNative, kSelectedResult };
+[[nodiscard]] OmniboxClick HitTestOmniboxClick(HWND window,
+                                               POINT down,
+                                               POINT up);
 [[nodiscard]] bool IsOnNewTab(HWND hwnd,
                               const std::vector<std::wstring>& extra_tab_names);
 

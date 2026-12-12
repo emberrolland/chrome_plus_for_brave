@@ -408,15 +408,15 @@ bool TraverseDescendantsRaw(const UiaSession& session,
   return false;
 }
 
-ComPtr<IUIAutomationElement> FindFirstDescendantByClass(
+ComPtr<IUIAutomationElement> FindFirstDescendant(
     const ComPtr<IUIAutomationElement>& root,
-    const ComPtr<IUIAutomationCondition>& class_condition) {
-  if (!root || !class_condition) {
+    const ComPtr<IUIAutomationCondition>& condition) {
+  if (!root || !condition) {
     return nullptr;
   }
 
   ComPtr<IUIAutomationElement> hit;
-  if (FAILED(root->FindFirst(TreeScope_Subtree, class_condition.Get(),
+  if (FAILED(root->FindFirst(TreeScope_Subtree, condition.Get(),
                              hit.ReleaseAndGetAddressOf()))) {
     return nullptr;
   }
@@ -654,14 +654,14 @@ std::optional<TabContainer> FindTabContainerInRegion(
     // The scoped `FindFirst` also matters functionally: Chromium materializes
     // this subtree lazily, and tree-walker navigation below `TabStripView`
     // returns no children until a scoped Find query has touched it.
-    if (const auto container = FindFirstDescendantByClass(
+    if (const auto container = FindFirstDescendant(
             region, session.class_conditions.unpinned_tab_container_view)) {
       return TabContainer{container, TabContainerKind::kUnified};
     }
     return std::nullopt;
   }
 
-  if (const auto tab_strip = FindFirstDescendantByClass(
+  if (const auto tab_strip = FindFirstDescendant(
           region, session.class_conditions.tab_strip_drag_context)) {
     if (const auto container = FindSiblingByClasses(
             session, tab_strip, {L"TabContainer", L"TabContainerImpl"})) {
@@ -670,7 +670,7 @@ std::optional<TabContainer> FindTabContainerInRegion(
     }
   }
 
-  if (const auto container = FindFirstDescendantByClass(
+  if (const auto container = FindFirstDescendant(
           region, session.class_conditions.horizontal_tab_container)) {
     DebugLog(L"UIA: resolved horizontal tab container via descendant");
     return TabContainer{container, TabContainerKind::kHorizontal};
@@ -888,7 +888,7 @@ bool IsOnTabCloseButton(const UiaSession& session,
     return false;
   }
 
-  const auto close_button = FindFirstDescendantByClass(
+  const auto close_button = FindFirstDescendant(
       tab_element, session.class_conditions.tab_close_button);
   return close_button && ContainsPoint(close_button, pt);
 }
@@ -993,7 +993,7 @@ std::optional<std::wstring> GetNewTabButtonName(
 
   ComPtr<IUIAutomationElement> button;
   if (ui && ui->region) {
-    button = FindFirstDescendantByClass(
+    button = FindFirstDescendant(
         ui->region, session.class_conditions.tab_strip_control_button);
   } else {
     const auto region =
@@ -1313,6 +1313,57 @@ bool IsOmniboxFocused() {
   return HasClassName(focused, {L"OmniboxViewViews", L"OmniboxResultView",
                                 L"BraveOmniboxViewViews",
                                 L"BraveOmniboxResultView"});
+}
+
+// The popup is mirrored in the browser UIA tree. WindowFromPoint may return
+// the renderer underneath a suggestion, so never resolve it from the point.
+OmniboxClick HitTestOmniboxClick(HWND window, POINT down, POINT up) {
+  const UiaSession* session = GetUiaSession();
+  if (!session) {
+    return OmniboxClick::kOutside;
+  }
+
+  const auto popup = FindShallowDescendantByClasses(
+      session->raw_view_walker.Get(), GetElementFromWindow(*session, window),
+      {L"BraveOmniboxPopupViewViews", L"OmniboxPopupViewViews"},
+      /*max_visited=*/384);
+  if (!popup || !ContainsPoint(popup, up)) {
+    return OmniboxClick::kOutside;
+  }
+
+  // A left press selects the row before the release opens it. Require both
+  // endpoints to be inside that same selected result, never the default row
+  // merely because it happens to have keyboard focus.
+  ScopedVariant selected;
+  selected.Ref().vt = VT_BOOL;
+  selected.Ref().boolVal = VARIANT_TRUE;
+  ComPtr<IUIAutomationCondition> condition;
+  if (FAILED(session->automation->CreatePropertyCondition(
+          UIA_SelectionItemIsSelectedPropertyId, selected.Ref(),
+          condition.ReleaseAndGetAddressOf()))) {
+    return OmniboxClick::kNative;
+  }
+  const auto row = FindFirstDescendant(popup, condition);
+  if (!HasClassName(row, {L"BraveOmniboxResultView", L"OmniboxResultView"}) ||
+      !ContainsPoint(row, down) || !ContainsPoint(row, up)) {
+    return OmniboxClick::kNative;
+  }
+
+  // Remove, feedback, switch-to-tab and other actions belong to the row
+  // but must retain their own mouse handling.
+  const bool on_action =
+      TraverseDescendantsRaw(*session, row, [&](const auto& child) {
+        CONTROLTYPEID type = 0;
+        if (FAILED(child->get_CurrentControlType(&type))) {
+          return true;
+        }
+        return (type == UIA_ButtonControlTypeId ||
+                type == UIA_HyperlinkControlTypeId ||
+                type == UIA_ListItemControlTypeId ||
+                HasClassName(child, {L"OmniboxSuggestionButtonRowView"})) &&
+               (ContainsPoint(child, down) || ContainsPoint(child, up));
+      });
+  return on_action ? OmniboxClick::kNative : OmniboxClick::kSelectedResult;
 }
 
 bool IsOnNewTab(HWND hwnd, const std::vector<std::wstring>& extra_tab_names) {

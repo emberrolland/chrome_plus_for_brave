@@ -43,6 +43,8 @@ void Config::LoadConfig() {
   hover_tab_ = GetIniInt(L"tabs", L"hover_tab", 0) != 0;
   hover_tab_delay_ = LoadHoverTabDelay();
   open_url_new_tab_ = GetIniInt(L"tabs", L"open_url_new_tab", 0);
+  open_url_new_tab_mouse_ =
+      GetIniInt(L"tabs", L"open_url_new_tab_mouse", 0) == 1;
   bookmark_new_tab_ = GetIniInt(L"tabs", L"open_bookmark_new_tab", 0);
   new_tab_disable_ = GetIniInt(L"tabs", L"new_tab_disable", 1) != 0;
   disable_tab_names_ = StringSplit(

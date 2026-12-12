@@ -401,7 +401,7 @@ INPUT MakeKeyInput(UINT key, bool key_up) {
 
 }  // namespace
 
-void SendKey(std::initializer_list<UINT> keys) {
+bool SendKey(std::initializer_list<UINT> keys) {
   std::vector<INPUT> inputs;
   inputs.reserve(keys.size() * 2);
   for (const UINT key : keys) {
@@ -410,7 +410,8 @@ void SendKey(std::initializer_list<UINT> keys) {
   for (const UINT key : keys) {
     inputs.push_back(MakeKeyInput(key, /*key_up=*/true));
   }
-  ::SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+  return ::SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
+                     sizeof(INPUT)) == inputs.size();
 }
 
 namespace {

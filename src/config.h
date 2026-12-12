@@ -40,6 +40,7 @@ class Config {
   bool IsHoverTab() const { return hover_tab_; }
   int GetHoverTabDelay() const { return hover_tab_delay_; }
   int GetOpenUrlNewTabMode() const { return open_url_new_tab_; }
+  bool IsOpenUrlNewTabMouse() const { return open_url_new_tab_mouse_; }
   int GetBookmarkNewTabMode() const { return bookmark_new_tab_; }
   bool IsNewTabDisable() const { return new_tab_disable_; }
   const std::vector<std::wstring>& GetDisableTabNames() const {
@@ -85,6 +86,7 @@ class Config {
   bool hover_tab_;
   int hover_tab_delay_;
   int open_url_new_tab_;
+  bool open_url_new_tab_mouse_;
   int bookmark_new_tab_;
   bool new_tab_disable_;
   std::vector<std::wstring> disable_tab_names_;

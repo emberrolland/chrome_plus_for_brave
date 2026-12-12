@@ -119,7 +119,8 @@ void LaunchCommands(const std::wstring& get_commands, DWORD wait_ms = 0);
 
 // Presses `keys` in order, then releases them in the same order. Mouse
 // buttons are sent as mouse input. Every event carries `GetMagicCode()`.
-void SendKey(std::initializer_list<UINT> keys);
+// Returns true when Windows accepted the entire sequence.
+bool SendKey(std::initializer_list<UINT> keys);
 
 // Parse hotkey string like "Ctrl+Shift+A" into MAKELPARAM(modifiers, vk)
 // Supports modifiers: shift, ctrl/control, alt, win
