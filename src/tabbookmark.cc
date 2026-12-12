@@ -551,12 +551,13 @@ bool HandleOpenUrlNewTab(WPARAM wParam) {
     return false;
   }
 
-  if (config.IsNewTabDisable() &&
-      IsOnNewTab(GetForegroundWindow(), config.GetDisableTabNames())) {
+  // Avoid resolving a hidden tab strip for Enter presses inside web pages.
+  if (!IsOmniboxFocused()) {
     return false;
   }
 
-  if (!IsOmniboxFocused()) {
+  if (config.IsNewTabDisable() &&
+      IsOnNewTab(GetForegroundWindow(), config.GetDisableTabNames())) {
     return false;
   }
 

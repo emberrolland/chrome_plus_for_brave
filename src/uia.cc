@@ -44,6 +44,8 @@ struct CachedClassConditions {
   ComPtr<IUIAutomationCondition> bookmark_button;
   ComPtr<IUIAutomationCondition> menu_item_view;
   ComPtr<IUIAutomationCondition> tab_strip_control_button;
+  ComPtr<IUIAutomationCondition> brave_tab;
+  ComPtr<IUIAutomationCondition> brave_new_tab_button;
 };
 
 enum class TabContainerKind {
@@ -159,7 +161,11 @@ bool InitializeClassConditions(UiaSession* session) {
          CreateClassCondition(session->automation, L"MenuItemView",
                               &conditions.menu_item_view) &&
          CreateClassCondition(session->automation, L"TabStripControlButton",
-                              &conditions.tab_strip_control_button);
+                              &conditions.tab_strip_control_button) &&
+         CreateClassCondition(session->automation, L"BraveTab",
+                              &conditions.brave_tab) &&
+         CreateClassCondition(session->automation, L"BraveNewTabButton",
+                              &conditions.brave_new_tab_button);
 }
 
 UiaSession* GetUiaSession() {
@@ -884,13 +890,13 @@ bool IsOnTabCloseButton(const UiaSession& session,
 // hidden in a collapsed group; `IsSelected` filters the result either way.
 ComPtr<IUIAutomationElement> FindSelectedTabElement(
     const UiaSession& session,
-    const TabContainer& tab_container) {
+    const ComPtr<IUIAutomationElement>& root,
+    TreeScope scope,
+    const ComPtr<IUIAutomationCondition>& tab_condition) {
   ComPtr<IUIAutomationElementArray> tab_elements;
-  if (FAILED(tab_container.element->FindAllBuildCache(
-          GetTabElementScope(tab_container.kind),
-          GetTabElementCondition(session, tab_container.kind).Get(),
-          session.raw_view_request.Get(),
-          tab_elements.ReleaseAndGetAddressOf()))) {
+  if (FAILED(root->FindAllBuildCache(scope, tab_condition.Get(),
+                                     session.raw_view_request.Get(),
+                                     tab_elements.ReleaseAndGetAddressOf()))) {
     return nullptr;
   }
   return FindFirstInArray(tab_elements, IsSelected);
@@ -949,29 +955,47 @@ ComPtr<IUIAutomationElement> FindRawTabStripRegionAncestor(
   return nullptr;
 }
 
+// Both Brave layouts put the tabs and the localized new-tab button in a
+// BraveHorizontalTabStripRegionView. A fully collapsed sidebar reports empty
+// rectangles, but selection is still available in the raw tree. Keep this
+// lookup separate from the visible rectangles required for mouse hit tests.
+ComPtr<IUIAutomationElement> FindBraveTabRegion(const UiaSession& session,
+                                                HWND hwnd) {
+  return FindShallowDescendantByClasses(
+      session.raw_view_walker.Get(), GetElementFromWindow(session, hwnd),
+      {L"BraveHorizontalTabStripRegionView"}, /*max_visited=*/512);
+}
+
 // The New Tab `TabStripControlButton` sits beside the tab container inside
 // the tab strip region, and anchoring there keeps the search out of the
 // content branch (a window-root search would cross it, issue #270). The
 // fullscreen fallback caches no region, so climb to it in the raw view and
 // search it there.
-std::optional<std::wstring> GetNewTabButtonName(const UiaSession& session,
-                                                const TabUiCache& ui) {
+std::optional<std::wstring> GetNewTabButtonName(
+    const UiaSession& session,
+    const TabUiCache* ui,
+    const ComPtr<IUIAutomationElement>& brave_region) {
   static std::optional<std::wstring> cached_name;
   if (cached_name.has_value()) {
     return cached_name;
   }
 
   ComPtr<IUIAutomationElement> button;
-  if (ui.region) {
+  if (ui && ui->region) {
     button = FindFirstDescendantByClass(
-        ui.region, session.class_conditions.tab_strip_control_button);
-  } else if (const auto region =
-                 FindRawTabStripRegionAncestor(session, ui.container.element)) {
-    if (FAILED(region->FindFirstBuildCache(
-            TreeScope_Subtree,
-            session.class_conditions.tab_strip_control_button.Get(),
-            session.raw_view_request.Get(), button.ReleaseAndGetAddressOf()))) {
-      button = nullptr;
+        ui->region, session.class_conditions.tab_strip_control_button);
+  } else {
+    const auto region =
+        ui ? FindRawTabStripRegionAncestor(session, ui->container.element)
+           : brave_region;
+    const auto& condition =
+        ui ? session.class_conditions.tab_strip_control_button
+           : session.class_conditions.brave_new_tab_button;
+    if (!region ||
+        FAILED(region->FindFirstBuildCache(TreeScope_Subtree, condition.Get(),
+                                           session.raw_view_request.Get(),
+                                           button.ReleaseAndGetAddressOf()))) {
+      return std::nullopt;
     }
   }
   if (!button) {
@@ -1284,12 +1308,22 @@ bool IsOnNewTab(HWND hwnd, const std::vector<std::wstring>& extra_tab_names) {
   }
 
   RECT region_rect;
-  TabUiCache* ui = GetValidatedTabUi(session, hwnd, &region_rect);
-  if (!ui) {
-    return false;
+  const TabUiCache* ui = GetValidatedTabUi(session, hwnd, &region_rect);
+  ComPtr<IUIAutomationElement> brave_region;
+  ComPtr<IUIAutomationElement> selected_tab;
+  if (ui) {
+    selected_tab = FindSelectedTabElement(
+        *session, ui->container.element, GetTabElementScope(ui->container.kind),
+        GetTabElementCondition(*session, ui->container.kind));
+  } else {
+    brave_region = FindBraveTabRegion(*session, hwnd);
+    if (!brave_region) {
+      return false;
+    }
+    selected_tab =
+        FindSelectedTabElement(*session, brave_region, TreeScope_Descendants,
+                               session->class_conditions.brave_tab);
   }
-
-  const auto selected_tab = FindSelectedTabElement(*session, ui->container);
   if (!selected_tab) {
     return false;
   }
@@ -1300,9 +1334,17 @@ bool IsOnNewTab(HWND hwnd, const std::vector<std::wstring>& extra_tab_names) {
     return false;
   }
 
-  const auto std_name = GetNewTabButtonName(*session, *ui);
-  if (std_name && selected_name->contains(*std_name)) {
-    return true;
+  const auto std_name = GetNewTabButtonName(*session, ui, brave_region);
+  if (std_name) {
+    // Brave may append a memory usage description to the accessible title.
+    if (brave_region) {
+      if (*selected_name == *std_name ||
+          selected_name->starts_with(*std_name + L" - ")) {
+        return true;
+      }
+    } else if (selected_name->contains(*std_name)) {
+      return true;
+    }
   }
 
   for (size_t i = 0; i < extra_tab_names.size(); ++i) {
