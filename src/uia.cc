@@ -1271,7 +1271,10 @@ bool IsOmniboxFocused() {
     return false;
   }
 
-  return HasClassName(focused, {L"OmniboxViewViews", L"OmniboxResultView"});
+  // Brave exposes its own subclasses for the address field and suggestions.
+  return HasClassName(focused, {L"OmniboxViewViews", L"OmniboxResultView",
+                                L"BraveOmniboxViewViews",
+                                L"BraveOmniboxResultView"});
 }
 
 bool IsOnNewTab(HWND hwnd, const std::vector<std::wstring>& extra_tab_names) {
