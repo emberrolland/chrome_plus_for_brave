@@ -338,7 +338,29 @@ bool HandleDrag(const MOUSEHOOKSTRUCT* pmouse) {
   return is_drag;
 }
 
-bool OpenOmniboxSelection(int mode, HWND window) {
+// Deliver a single Enter directly to the focused Views window. Only the
+// browser UI thread sees the temporary modifier state. Synchronous dispatch
+// bypasses the keyboard hook so the replacement cannot be swapped again.
+bool DispatchOmniboxEnter(HWND window, bool alt) {
+  BYTE saved[256];
+  if (GetFocus() != window || !GetKeyboardState(saved)) {
+    return false;
+  }
+  BYTE keys[256];
+  CopyMemory(keys, saved, sizeof(keys));
+  keys[VK_MENU] = keys[VK_LMENU] = alt ? 0x80 : 0;
+  keys[VK_RMENU] = 0;
+  if (!SetKeyboardState(keys)) {
+    return false;
+  }
+
+  const LPARAM data = 1 | (MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC) << 16);
+  SendMessageW(window, WM_KEYDOWN, VK_RETURN, data);
+  SetKeyboardState(saved);
+  return true;
+}
+
+bool OpenOmniboxSelection(int mode, HWND window, bool current_tab = false) {
   if (config.IsNewTabDisable() &&
       IsOnNewTab(window, config.GetDisableTabNames())) {
     return false;
@@ -347,7 +369,7 @@ bool OpenOmniboxSelection(int mode, HWND window) {
     return false;
   }
   if (mode == 1) {
-    return SendKey({VK_MENU, VK_RETURN});
+    return DispatchOmniboxEnter(window, !current_tab);
   }
   return mode == 2 && SendKey({VK_SHIFT, VK_MENU, VK_RETURN});
 }
@@ -610,8 +632,17 @@ bool HandleKeepTab(WPARAM wParam) {
 }
 
 bool HandleOpenUrlNewTab(WPARAM wParam) {
-  int mode = config.GetOpenUrlNewTabMode();
-  if (mode == 0 || wParam != VK_RETURN || IsKeyPressed(VK_MENU)) {
+  const int mode = config.GetOpenUrlNewTabMode();
+  if (mode == 0 || wParam != VK_RETURN) {
+    return false;
+  }
+  const bool alt = IsKeyPressed(VK_MENU);
+  if (mode == 1) {
+    if (IsKeyPressed(VK_SHIFT) || IsKeyPressed(VK_CONTROL) ||
+        IsKeyPressed(VK_LWIN) || IsKeyPressed(VK_RWIN)) {
+      return false;
+    }
+  } else if (alt) {
     return false;
   }
 
@@ -620,7 +651,7 @@ bool HandleOpenUrlNewTab(WPARAM wParam) {
     return false;
   }
 
-  return OpenOmniboxSelection(mode, GetForegroundWindow());
+  return OpenOmniboxSelection(mode, GetForegroundWindow(), alt);
 }
 
 // Keyboard handler for tab and bookmark operations

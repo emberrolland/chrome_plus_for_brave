@@ -42,6 +42,7 @@ Use [Pitstop](https://github.com/Bush2021/pitstop) to set up Chrome and Chrome++
 - Switch tabs with the mouse wheel while holding the right mouse button.
 - Activate a tab by resting the cursor on it.
 - Open omnibox input or bookmarks in a new tab.
+- With `open_url_new_tab=1`, pressing `Enter` in the address bar opens a foreground tab, `Alt+Enter` uses the current tab, and `Shift+Alt+Enter` still opens a background tab. Tabs excluded by `new_tab_disable` keep the native shortcuts.
 - Set `open_url_new_tab_mouse=1` under `[tabs]` to apply `open_url_new_tab` to plain left clicks on omnibox suggestions (`1` foreground, `2` background). This is off by default. Modified clicks and action buttons keep their native behavior. If Chrome++ remaps the corresponding `Alt+Enter` or `Shift+Alt+Enter` shortcut, the click also keeps its native behavior.
 - Control new-tab detection through `new_tab_disable` and `new_tab_disable_name`.
 

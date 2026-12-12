@@ -42,6 +42,7 @@ Chrome++ Next 是一个 `version.dll` 注入项目，会与 `chrome.exe` 一同�
 - 按住右键时滚轮切换标签页。
 - 鼠标在标签页上停留后自动激活该标签页。
 - 将地址栏输入内容或书签在新标签页中打开。
+- 设置 `open_url_new_tab=1` 后，在地址栏按 `Enter` 会新建前台标签页，按 `Alt+Enter` 在当前页打开，按 `Shift+Alt+Enter` 仍在后台打开。命中 `new_tab_disable` 例外时保留原生快捷键。
 - 将 `[tabs]` 下的 `open_url_new_tab_mouse` 设为 `1` 后，左键单击地址栏建议也会沿用 `open_url_new_tab` 的设置（`1` 前台，`2` 后台）。鼠标功能默认关闭。按住修饰键、点击建议操作按钮，或对应的 `Alt+Enter` / `Shift+Alt+Enter` 被本项目映射为其他命令时，保留原生点击行为。
 - 通过 `new_tab_disable` 和 `new_tab_disable_name` 控制新标签页判定。
 
