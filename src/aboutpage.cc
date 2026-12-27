@@ -34,6 +34,10 @@ constexpr std::string_view kHtml =
     R"(href="https://github.com/Bush2021/chrome_plus">Chrome++ Next</a> )" RELEASE_VER_STR BUILD_ARCH
     "</div>";
 
+// Keep Brave's own update status and license links intact.
+constexpr std::string_view kBraveHtml =
+    "Powered by Chrome++ Next " RELEASE_VER_STR BUILD_ARCH "<br>";
+
 // The locale pak Chrome is loading. `base::MemoryMappedFile` creates the
 // file's mapping, asks for the file's size and maps a view, and `ui::DataPack`
 // rejects a pak whose index passes that size. So the mapping it gets has room
@@ -76,7 +80,7 @@ HANDLE MapWithRoom(HANDLE file, HANDLE original) {
   }
   const std::span<const uint8_t> bytes(static_cast<const uint8_t*>(pak),
                                        static_cast<size_t>(size.QuadPart));
-  std::vector<uint8_t> patched = AddToLicenseText(bytes, kHtml);
+  std::vector<uint8_t> patched = AddToLicenseText(bytes, kHtml, kBraveHtml);
   HANDLE mapping = nullptr;
   uint8_t* view = nullptr;
   if (!patched.empty()) {

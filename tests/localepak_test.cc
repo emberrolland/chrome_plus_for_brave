@@ -53,6 +53,20 @@ TEST(AddToLicenseTextTest, KeepsTheOtherTexts) {
                      "after"}));
 }
 
+TEST(AddToLicenseTextTest, UsesBravesVisibleLicenseAndKeepsOtherLinks) {
+  constexpr std::string_view other =
+      R"(Brave <a href="$1" aria-description="$3">Brave</a> <a href="$2">OS</a>)";
+  constexpr std::string_view license =
+      R"(<a href="$1">License</a> (MPL) <a href="$2">Software</a>)"
+      R"(<a href="$4">Source</a> <a href="$3">Instructions</a>)";
+  constexpr std::string_view version = "Version<br>";
+  EXPECT_EQ(AddToLicenseText(MakePak({other, license, "after"}), kHtml,
+                             version),
+            MakePak({other, std::string(version) + std::string(license),
+                     "after"}));
+  EXPECT_TRUE(AddToLicenseText(MakePak({other, "MPL"}), kHtml, version).empty());
+}
+
 TEST(AddToLicenseTextTest, LeavesAPakWithoutTheText) {
   EXPECT_TRUE(AddToLicenseText(MakePak({"before", "Chromium", "after"}), kHtml)
                   .empty());

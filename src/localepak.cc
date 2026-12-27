@@ -23,16 +23,26 @@ struct PakEntry {
 constexpr uint32_t kPakVersion = 5;
 constexpr uint8_t kUtf8 = 1;
 
-// `IDS_VERSION_UI_LICENSE`, whose links and "Chromium" no language translates.
-bool IsLicenseText(std::string_view text) {
-  return text.contains("Chromium") && text.contains(R"(href="$1")") &&
-         text.contains(R"(href="$2")");
+// Brave ships the Chromium license too, but settings/help uses the MPL
+// notice with four links. The links can change order in translation.
+std::string_view LicensePrefix(std::string_view text,
+                               std::string_view chrome_html,
+                               std::string_view brave_html) {
+  if (!text.contains(R"(href="$1")") || !text.contains(R"(href="$2")")) {
+    return {};
+  }
+  if (text.contains("MPL") && text.contains(R"(href="$3")") &&
+      text.contains(R"(href="$4")")) {
+    return brave_html;
+  }
+  return text.contains("Chromium") ? chrome_html : std::string_view{};
 }
 
 }  // namespace
 
 std::vector<uint8_t> AddToLicenseText(std::span<const uint8_t> pak,
-                                      std::string_view html) {
+                                      std::string_view chrome_html,
+                                      std::string_view brave_html) {
   PakHeader header;
   if (pak.size() < sizeof(header)) {
     return {};
@@ -54,8 +64,10 @@ std::vector<uint8_t> AddToLicenseText(std::span<const uint8_t> pak,
     if (begin > end || end > pak.size()) {
       return {};
     }
-    if (!IsLicenseText(
-            {reinterpret_cast<const char*>(pak.data()) + begin, end - begin})) {
+    const std::string_view html = LicensePrefix(
+        {reinterpret_cast<const char*>(pak.data()) + begin, end - begin},
+        chrome_html, brave_html);
+    if (html.empty()) {
       continue;
     }
     for (size_t later = i + 1; later < entry_count; ++later) {
