@@ -11,8 +11,10 @@
 #include <utility>
 #include <vector>
 
+#include "chromewindow.h"
 #include "com_initializer.h"
-#include "utils.h"
+#include "debuglog.h"
+#include "tabstrip.h"
 
 namespace {
 
@@ -37,7 +39,7 @@ class ScopedVariant {
 struct CachedClassConditions {
   ComPtr<IUIAutomationCondition> tab_strip_drag_context;
   ComPtr<IUIAutomationCondition> horizontal_tab_container;
-  ComPtr<IUIAutomationCondition> unpinned_tab_container_view;
+  ComPtr<IUIAutomationCondition> tab_strip_view;
   ComPtr<IUIAutomationCondition> tab;
   ComPtr<IUIAutomationCondition> tab_view;
   ComPtr<IUIAutomationCondition> tab_close_button;
@@ -52,10 +54,10 @@ enum class TabContainerKind {
   kHorizontal,
   // Chrome 151 rebuilt the vertical strip on the unified TabCollectionNode
   // system (chrome/browser/ui/views/tabs/common/tab_strip_view.h): the
-  // container is `UnpinnedTabContainerView` and tabs are `TabView`. The
-  // horizontal strip moves to the same classes once
-  // `tabs::kTabStripUnification` ships enabled.
+  // container is `TabStripView` and tabs are `TabView`. The horizontal strip
+  // moves to the same classes once `tabs::kTabStripUnification` ships enabled.
   kUnified,
+  kBrave,
 };
 
 struct TabContainer {
@@ -78,9 +80,6 @@ struct TabUiCache {
   // control view hides the tab strip region there).
   ComPtr<IUIAutomationElement> region;
   TabContainer container;
-  // Brave's outer strip is sufficient for wheel hit tests, even when its
-  // individual tabs aren't exposed in the control view.
-  ComPtr<IUIAutomationElement> brave_wheel_region;
 };
 
 // TODO: Evaluate `IUIAutomationCacheRequest` and `BuildCache` for tab
@@ -97,6 +96,7 @@ struct UiaSession {
   ComPtr<IUIAutomationCacheRequest> raw_view_request;
   CachedClassConditions class_conditions;
   TabUiCache tab_ui_cache;
+  ClosingTabs closing_tabs;
 };
 
 UiaSession& GetThreadLocalUiaSession() {
@@ -152,8 +152,8 @@ bool InitializeClassConditions(UiaSession* session) {
   return CreateClassCondition(session->automation,
                               L"TabStrip::TabDragContextImpl",
                               &conditions.tab_strip_drag_context) &&
-         CreateClassCondition(session->automation, L"UnpinnedTabContainerView",
-                              &conditions.unpinned_tab_container_view) &&
+         CreateClassCondition(session->automation, L"TabStripView",
+                              &conditions.tab_strip_view) &&
          CreateClassCondition(session->automation, L"Tab", &conditions.tab) &&
          CreateClassCondition(session->automation, L"TabView",
                               &conditions.tab_view) &&
@@ -237,16 +237,6 @@ class ScopedBstr {
  private:
   BSTR bstr_ = nullptr;
 };
-
-ComPtr<IUIAutomationElement> GetFocusedElement(const UiaSession& session) {
-  ComPtr<IUIAutomationElement> focused;
-  if (FAILED(session.automation->GetFocusedElement(
-          focused.ReleaseAndGetAddressOf())) ||
-      !focused) {
-    return nullptr;
-  }
-  return focused;
-}
 
 ComPtr<IUIAutomationElement> GetElementFromWindow(const UiaSession& session,
                                                   HWND hwnd) {
@@ -356,15 +346,6 @@ bool IsValidBookmark(const ComPtr<IUIAutomationElement>& element) {
          (view.contains(L':') || view.contains(L'.'));
 }
 
-// Walker-based traversal has a blind spot on Chrome 152+'s unified tab strip:
-// Chromium materializes the accessibility subtree below `TabStripView`
-// lazily, and until a scoped FindFirst/FindAll has touched it, walker
-// navigation (raw and control view alike) reports the node as childless --
-// Find queries reach the tabs regardless. Callers must therefore only anchor
-// this traversal on containers that were themselves resolved via a scoped
-// Find (`FindTabContainerInRegion` guarantees that order); anchoring on a
-// walker-discovered node such as `TabStripView` can silently count zero.
-// Observed on Canary 152.0.7956.0 while debugging issue #275.
 template <typename Visitor>
 bool TraverseDescendantsRaw(const UiaSession& session,
                             const ComPtr<IUIAutomationElement>& root,
@@ -408,37 +389,19 @@ bool TraverseDescendantsRaw(const UiaSession& session,
   return false;
 }
 
-ComPtr<IUIAutomationElement> FindFirstDescendant(
+ComPtr<IUIAutomationElement> FindFirstDescendantByClass(
     const ComPtr<IUIAutomationElement>& root,
-    const ComPtr<IUIAutomationCondition>& condition) {
-  if (!root || !condition) {
+    const ComPtr<IUIAutomationCondition>& class_condition) {
+  if (!root || !class_condition) {
     return nullptr;
   }
 
   ComPtr<IUIAutomationElement> hit;
-  if (FAILED(root->FindFirst(TreeScope_Subtree, condition.Get(),
+  if (FAILED(root->FindFirst(TreeScope_Subtree, class_condition.Get(),
                              hit.ReleaseAndGetAddressOf()))) {
     return nullptr;
   }
   return hit;
-}
-
-std::optional<int> CountDescendantsByClassRaw(
-    const UiaSession& session,
-    const ComPtr<IUIAutomationElement>& root,
-    std::wstring_view class_name) {
-  if (!root || !session.raw_view_walker) {
-    return std::nullopt;
-  }
-
-  int count = 0;
-  TraverseDescendantsRaw(session, root, [&](const auto& node) {
-    if (HasClassName(node, {class_name})) {
-      ++count;
-    }
-    return false;
-  });
-  return count;
 }
 
 ComPtr<IUIAutomationElement> FindSiblingByClasses(
@@ -486,6 +449,19 @@ bool HasNativeWindowHandle(const ComPtr<IUIAutomationElement>& element) {
     return false;
   }
   return native_window != nullptr;
+}
+
+// True for the content views and for elements hosting their own HWND
+// (`Intermediate D3D Window`, the WebContents host `Chrome_WidgetWin_1`,
+// `Chrome_RenderWidgetHostHWND`). A walk must not descend into them; see
+// `FindShallowDescendantByClasses`.
+bool IsContentBoundary(const ComPtr<IUIAutomationElement>& element,
+                       std::wstring_view class_name) {
+  return std::ranges::contains(
+             std::initializer_list<std::wstring_view>{
+                 L"MultiContentsView", L"WebView", L"ContentsWebView"},
+             class_name) ||
+         HasNativeWindowHandle(element);
 }
 
 // Breadth-first search for the first descendant whose class name is in
@@ -554,7 +530,6 @@ ComPtr<IUIAutomationElement> FindShallowDescendantByClasses(
     const QueuedElement current = std::move(queue[next_index]);
     ++next_index;
     if (++visited > max_visited) {
-      DebugLog(L"UIA: chrome-only BFS exhausted its element budget");
       return nullptr;
     }
 
@@ -572,17 +547,117 @@ ComPtr<IUIAutomationElement> FindShallowDescendantByClasses(
     if (current.depth >= kMaxDepth) {
       continue;
     }
-    if (std::ranges::contains(
-            std::initializer_list<std::wstring_view>{
-                L"MultiContentsView", L"WebView", L"ContentsWebView"},
-            class_name_view) ||
-        HasNativeWindowHandle(current.element)) {
+    if (IsContentBoundary(current.element, class_name_view)) {
       continue;
     }
     enqueue_children(current.element, current.depth + 1);
   }
 
   return nullptr;
+}
+
+// The debug log names elements by class and rectangle only: the names of tabs
+// and bookmarks are page titles and URLs, and reporters post the log publicly.
+std::wstring GetClassText(const ComPtr<IUIAutomationElement>& element) {
+  ScopedBstr class_name;
+  if (!element || FAILED(element->get_CurrentClassName(class_name.Receive())) ||
+      !class_name || class_name.Length() == 0) {
+    return L"?";
+  }
+  return std::wstring(class_name.Get(), class_name.Length());
+}
+
+std::wstring DescribeElement(const ComPtr<IUIAutomationElement>& element) {
+  std::wstring text = GetClassText(element);
+  RECT rect;
+  if (element && SUCCEEDED(element->get_CurrentBoundingRectangle(&rect))) {
+    text += L" " + RectText(rect);
+  }
+  return text;
+}
+
+// `element` and its ancestors up to `BrowserView` or the window, innermost
+// first.
+std::wstring DescribeAncestors(const UiaSession& session,
+                               ComPtr<IUIAutomationElement> element) {
+  constexpr int kMaxAncestors = 12;
+  std::wstring text = DescribeElement(element);
+  for (int i = 0; i < kMaxAncestors && !HasNativeWindowHandle(element); ++i) {
+    ComPtr<IUIAutomationElement> parent;
+    if (FAILED(session.control_view_walker->GetParentElement(
+            element.Get(), parent.ReleaseAndGetAddressOf())) ||
+        !parent) {
+      break;
+    }
+    const std::wstring class_name = GetClassText(parent);
+    text += L" < " + class_name;
+    if (class_name == L"BrowserView") {
+      break;
+    }
+    element = std::move(parent);
+  }
+  return text;
+}
+
+// Logs `element` and its subtree, indented. This is what a report needs when
+// a Chrome update moves or renames the tab strip.
+void LogSubtree(IUIAutomationTreeWalker* walker,
+                const ComPtr<IUIAutomationElement>& element,
+                int depth,
+                int max_depth) {
+  constexpr int kMaxChildren = 8;
+  DebugLog(L"UIA:   {}{}", std::wstring(depth * 2, L' '),
+           DescribeElement(element));
+  // The root may be the window itself, which hosts an HWND.
+  if (depth >= max_depth ||
+      (depth > 0 && IsContentBoundary(element, GetClassText(element)))) {
+    return;
+  }
+  ComPtr<IUIAutomationElement> child;
+  if (FAILED(walker->GetFirstChildElement(element.Get(),
+                                          child.ReleaseAndGetAddressOf()))) {
+    return;
+  }
+  int count = 0;
+  while (child) {
+    if (++count <= kMaxChildren) {
+      LogSubtree(walker, child, depth + 1, max_depth);
+    }
+    ComPtr<IUIAutomationElement> next;
+    if (FAILED(walker->GetNextSiblingElement(child.Get(),
+                                             next.ReleaseAndGetAddressOf()))) {
+      break;
+    }
+    child = std::move(next);
+  }
+  if (count > kMaxChildren) {
+    DebugLog(L"UIA:   {}+{} more", std::wstring((depth + 1) * 2, L' '),
+             count - kMaxChildren);
+  }
+}
+
+// A window resolves its tab UI again whenever another window was used in
+// between, and popups of one kind resolve alike, so the debug log gets each
+// outcome once. `signature` leaves out what differs between such repeats:
+// the window and the rectangles. Only the UI thread, where the input hooks
+// run, resolves.
+std::vector<std::wstring> logged_outcomes;
+
+bool IsNewForLog(const std::wstring& signature) {
+  constexpr size_t kMaxSignatures = 32;
+  std::vector<std::wstring>& logged = logged_outcomes;
+  if (std::ranges::contains(logged, signature)) {
+    return false;
+  }
+  if (logged.size() == kMaxSignatures) {
+    logged.erase(logged.begin());
+  }
+  logged.push_back(signature);
+  return true;
+}
+
+uintptr_t WindowId(HWND hwnd) {
+  return reinterpret_cast<uintptr_t>(hwnd);
 }
 
 TreeScope GetTabElementScope(TabContainerKind kind) {
@@ -593,48 +668,18 @@ TreeScope GetTabElementScope(TabContainerKind kind) {
                                                : TreeScope_Subtree;
 }
 
-std::wstring_view GetTabElementClassName(TabContainerKind kind) {
-  switch (kind) {
-    case TabContainerKind::kHorizontal:
-      return L"Tab";
-    case TabContainerKind::kUnified:
-      return L"TabView";
-  }
-  return L"Tab";
-}
-
 const ComPtr<IUIAutomationCondition>& GetTabElementCondition(
     const UiaSession& session,
     TabContainerKind kind) {
   switch (kind) {
     case TabContainerKind::kHorizontal:
       return session.class_conditions.tab;
+    case TabContainerKind::kBrave:
+      return session.class_conditions.brave_tab;
     case TabContainerKind::kUnified:
       return session.class_conditions.tab_view;
   }
   return session.class_conditions.tab;
-}
-
-bool IsWindowFullScreen(HWND hwnd) {
-  RECT window_rect;
-  if (!GetWindowRect(hwnd, &window_rect)) {
-    return false;
-  }
-
-  const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-  if (!monitor) {
-    return false;
-  }
-
-  MONITORINFO monitor_info = {sizeof(monitor_info)};
-  if (!GetMonitorInfoW(monitor, &monitor_info)) {
-    return false;
-  }
-
-  return window_rect.left == monitor_info.rcMonitor.left &&
-         window_rect.top == monitor_info.rcMonitor.top &&
-         window_rect.right == monitor_info.rcMonitor.right &&
-         window_rect.bottom == monitor_info.rcMonitor.bottom;
 }
 
 // Resolves the tab container inside an already validated tab strip region.
@@ -649,33 +694,29 @@ std::optional<TabContainer> FindTabContainerInRegion(
   if (vertical) {
     // The vertical strip is the unified TabCollectionNode system: the subtree
     // is `TabStripView ▸ ScrollView ▸ Viewport ▸ UnpinnedTabContainerView ▸
-    // TabView`. Anchoring on the unpinned container keeps pinned tabs (a
-    // sibling `PinnedTabContainerView`) out of hit-testing and counts.
+    // TabView`, and pinned tabs are in a `PinnedTabContainerView` beside it.
     // The scoped `FindFirst` also matters functionally: Chromium materializes
     // this subtree lazily, and tree-walker navigation below `TabStripView`
     // returns no children until a scoped Find query has touched it.
-    if (const auto container = FindFirstDescendant(
-            region, session.class_conditions.unpinned_tab_container_view)) {
+    if (const auto container = FindFirstDescendantByClass(
+            region, session.class_conditions.tab_strip_view)) {
       return TabContainer{container, TabContainerKind::kUnified};
     }
     return std::nullopt;
   }
 
-  if (const auto tab_strip = FindFirstDescendant(
+  if (const auto tab_strip = FindFirstDescendantByClass(
           region, session.class_conditions.tab_strip_drag_context)) {
     if (const auto container = FindSiblingByClasses(
             session, tab_strip, {L"TabContainer", L"TabContainerImpl"})) {
-      DebugLog(L"UIA: resolved horizontal tab container via sibling");
       return TabContainer{container, TabContainerKind::kHorizontal};
     }
   }
 
-  if (const auto container = FindFirstDescendant(
+  if (const auto container = FindFirstDescendantByClass(
           region, session.class_conditions.horizontal_tab_container)) {
-    DebugLog(L"UIA: resolved horizontal tab container via descendant");
     return TabContainer{container, TabContainerKind::kHorizontal};
   }
-  DebugLog(L"UIA: horizontal tab container not found");
   return std::nullopt;
 }
 
@@ -692,8 +733,85 @@ ComPtr<IUIAutomationElement> FindTabStripRegion(
   return FindShallowDescendantByClasses(
       session.control_view_walker.Get(), anchor,
       {L"HorizontalTabStripRegionViewOld", L"VerticalTabStripRegionView",
-       L"BraveHorizontalTabStripRegionView", L"BraveVerticalTabStripContainerView"},
+       L"BraveHorizontalTabStripRegionView",
+       L"BraveVerticalTabStripContainerView"},
       /*max_visited=*/256);
+}
+
+void LogResolvedTabUi(HWND hwnd,
+                      const TabUiCache& ui,
+                      std::wstring_view route) {
+  if (!IsDebugLogEnabled()) {
+    return;
+  }
+  const std::wstring region =
+      ui.region ? GetClassText(ui.region) : L"the raw view";
+  if (!IsNewForLog(GetClassText(ui.container.element) + L" in " + region +
+                   std::wstring(route))) {
+    return;
+  }
+  DebugLog(L"UIA: window {}: tabs in {} in {}{}", WindowId(hwnd),
+           DescribeElement(ui.container.element),
+           ui.region ? DescribeElement(ui.region) : region, route);
+}
+
+// Logs the part of the tree where the tab strip should have been: the region's
+// subtree when it has no container, else `BrowserView`'s children with the
+// subtrees of those named like tab views, else the whole window, as in a
+// popup.
+void LogMissingTabUi(const UiaSession& session,
+                     HWND hwnd,
+                     const ComPtr<IUIAutomationElement>& anchor,
+                     const ComPtr<IUIAutomationElement>& region,
+                     bool fullscreen) {
+  if (!IsDebugLogEnabled()) {
+    return;
+  }
+  IUIAutomationTreeWalker* walker = session.control_view_walker.Get();
+  const wchar_t* mode = fullscreen ? L" (fullscreen)" : L"";
+  if (region) {
+    if (IsNewForLog(L"no container in " + GetClassText(region))) {
+      DebugLog(L"UIA: window {}: no tab container{}:", WindowId(hwnd), mode);
+      LogSubtree(walker, region, 0, 4);
+    }
+    return;
+  }
+  const auto browser_view = FindShallowDescendantByClasses(
+      walker, anchor, {L"BrowserView", L"BraveBrowserView"},
+      /*max_visited=*/64);
+  const ComPtr<IUIAutomationElement>& root =
+      browser_view ? browser_view : anchor;
+  std::vector<ComPtr<IUIAutomationElement>> children;
+  std::wstring signature = browser_view ? L"no region:" : L"no BrowserView:";
+  ComPtr<IUIAutomationElement> child;
+  walker->GetFirstChildElement(root.Get(), child.ReleaseAndGetAddressOf());
+  while (child) {
+    signature += L" " + GetClassText(child);
+    children.push_back(child);
+    ComPtr<IUIAutomationElement> next;
+    if (FAILED(walker->GetNextSiblingElement(child.Get(),
+                                             next.ReleaseAndGetAddressOf()))) {
+      break;
+    }
+    child = std::move(next);
+  }
+  if (!IsNewForLog(signature)) {
+    return;
+  }
+  if (!browser_view) {
+    DebugLog(L"UIA: window {}: no BrowserView{}:", WindowId(hwnd), mode);
+    LogSubtree(walker, anchor, 0, 4);
+    return;
+  }
+  DebugLog(L"UIA: window {}: no tab strip region{}:", WindowId(hwnd), mode);
+  DebugLog(L"UIA:   {}", DescribeElement(browser_view));
+  for (const auto& view : children) {
+    if (GetClassText(view).contains(L"Tab")) {
+      LogSubtree(walker, view, 1, 4);
+    } else {
+      DebugLog(L"UIA:     {}", DescribeElement(view));
+    }
+  }
 }
 
 TabUiCache* ResolveTabUi(UiaSession* session, HWND hwnd) {
@@ -718,7 +836,9 @@ TabUiCache* ResolveTabUi(UiaSession* session, HWND hwnd) {
     return nullptr;
   }
 
-  auto region = FindTabStripRegion(*session, window_element);
+  ComPtr<IUIAutomationElement> anchor = window_element;
+  std::wstring_view route;
+  auto region = FindTabStripRegion(*session, anchor);
   if (!region && !fullscreen &&
       FindShallowDescendantByClasses(session->control_view_walker.Get(),
                                      window_element, {L"FindBarView"},
@@ -727,32 +847,38 @@ TabUiCache* ResolveTabUi(UiaSession* session, HWND hwnd) {
     // view. While it is visible, `ElementFromHandle` can expose only that
     // widget's UIA fragment instead of `BrowserView`.
     // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/ui/views/find_bar_host.cc
-    DebugLog(L"UIA: recovering tab UI while find bar is visible");
-    const auto browser_view = FindBrowserViewFromTopChrome(*session, hwnd);
-    if (!browser_view) {
-      DebugLog(L"UIA: failed to recover BrowserView from browser chrome");
-      return nullptr;
-    }
-    region = FindTabStripRegion(*session, browser_view);
-    if (!region) {
-      DebugLog(L"UIA: recovered BrowserView has no tab strip region");
+    route = L" (found with the find bar open)";
+    if (const auto browser_view =
+            FindBrowserViewFromTopChrome(*session, hwnd)) {
+      anchor = browser_view;
+      region = FindTabStripRegion(*session, anchor);
+    } else if (IsDebugLogEnabled() &&
+               IsNewForLog(L"find bar hides BrowserView")) {
+      DebugLog(
+          L"UIA: window {}: the find bar hides BrowserView, and the "
+          L"top-left corner doesn't lead to it",
+          WindowId(hwnd));
     }
   }
 
   if (region) {
-    // The vertical strip wraps the horizontal strip. The breadth-first
-    // lookup picks the outer view, including the space below the last tab.
+    // Brave wraps its horizontal strip inside the vertical sidebar. Use
+    // the outer bounds for wheel events, including space below the last tab.
     if (HasClassName(region, {L"BraveHorizontalTabStripRegionView",
                               L"BraveVerticalTabStripContainerView"})) {
-      cache.brave_wheel_region = region;
-      return nullptr;
+      cache.region = region;
+      cache.container = TabContainer{region, TabContainerKind::kBrave};
+      LogResolvedTabUi(hwnd, cache, route);
+      return &cache;
     }
     const bool vertical = HasClassName(region, {L"VerticalTabStripRegionView"});
     if (auto container = FindTabContainerInRegion(*session, region, vertical)) {
       cache.region = region;
       cache.container = std::move(*container);
+      LogResolvedTabUi(hwnd, cache, route);
       return &cache;
     }
+    LogMissingTabUi(*session, hwnd, anchor, region, fullscreen);
     return nullptr;
   }
 
@@ -764,18 +890,18 @@ TabUiCache* ResolveTabUi(UiaSession* session, HWND hwnd) {
     // browser windows.
     if (const auto container = FindShallowDescendantByClasses(
             session->raw_view_walker.Get(), window_element,
-            {L"TabContainer", L"TabContainerImpl", L"UnpinnedTabContainerView"},
+            {L"TabContainer", L"TabContainerImpl", L"TabStripView"},
             /*max_visited=*/512)) {
-      const TabContainerKind kind =
-          HasClassName(container, {L"UnpinnedTabContainerView"})
-              ? TabContainerKind::kUnified
-              : TabContainerKind::kHorizontal;
+      const TabContainerKind kind = HasClassName(container, {L"TabStripView"})
+                                        ? TabContainerKind::kUnified
+                                        : TabContainerKind::kHorizontal;
       cache.container = TabContainer{container, kind};
-      DebugLog(L"UIA: resolved fullscreen tab container");
+      LogResolvedTabUi(hwnd, cache, L" (fullscreen)");
       return &cache;
     }
   }
 
+  LogMissingTabUi(*session, hwnd, anchor, nullptr, fullscreen);
   return nullptr;
 }
 
@@ -803,6 +929,13 @@ TabUiCache* GetValidatedTabUi(UiaSession* session, HWND hwnd, RECT* gate_rect) {
     const ComPtr<IUIAutomationElement>& gate =
         ui->region ? ui->region : ui->container.element;
     if (SUCCEEDED(gate->get_CurrentBoundingRectangle(gate_rect))) {
+      if (ui->container.kind == TabContainerKind::kBrave &&
+          (!IsRectEmpty(gate_rect) ||
+           GetTickCount64() < ui->retry_after_ticks)) {
+        // A collapsed sidebar may have no bounds. Its selected tab is
+        // still accessible and a point cannot hit an empty rectangle.
+        return ui;
+      }
       if (!ui->region) {
         // Fullscreen raw-view fallback: the auto-hidden strip may
         // legitimately report an empty rectangle, so a successful read stays
@@ -817,6 +950,11 @@ TabUiCache* GetValidatedTabUi(UiaSession* session, HWND hwnd, RECT* gate_rect) {
         return ui;
       }
     }
+    DebugLog(L"UIA: window {}: the tab strip is gone, resolving it again",
+             WindowId(hwnd));
+    // A layout toggled back resolves to an outcome already logged; log it
+    // again so the line after this one shows what the strip became.
+    logged_outcomes.clear();
     session->tab_ui_cache = TabUiCache();
   }
   return nullptr;
@@ -888,7 +1026,7 @@ bool IsOnTabCloseButton(const UiaSession& session,
     return false;
   }
 
-  const auto close_button = FindFirstDescendant(
+  const auto close_button = FindFirstDescendantByClass(
       tab_element, session.class_conditions.tab_close_button);
   return close_button && ContainsPoint(close_button, pt);
 }
@@ -898,52 +1036,67 @@ bool IsOnTabCloseButton(const UiaSession& session,
 // tab there (issue #299). Hit-testing keeps the control view because the
 // hidden tabs still report their strip rectangle, which overlaps the
 // bookmark bar on the fullscreen New Tab page. The raw view also returns tabs
-// hidden in a collapsed group; `IsSelected` filters the result either way.
-ComPtr<IUIAutomationElement> FindSelectedTabElement(
+// hidden in a collapsed group. A tree walker can't replace the search: the
+// unified strip of Chrome 152 creates the accessibility nodes of its tabs only
+// when a Find reaches them, and until then a walker sees none (issue #275).
+std::vector<ComPtr<IUIAutomationElement>> FindRawTabElements(
     const UiaSession& session,
-    const ComPtr<IUIAutomationElement>& root,
-    TreeScope scope,
-    const ComPtr<IUIAutomationCondition>& tab_condition) {
+    const TabContainer& tab_container) {
+  std::vector<ComPtr<IUIAutomationElement>> tabs;
   ComPtr<IUIAutomationElementArray> tab_elements;
-  if (FAILED(root->FindAllBuildCache(scope, tab_condition.Get(),
-                                     session.raw_view_request.Get(),
-                                     tab_elements.ReleaseAndGetAddressOf()))) {
-    return nullptr;
+  int length = 0;
+  if (FAILED(tab_container.element->FindAllBuildCache(
+          GetTabElementScope(tab_container.kind),
+          GetTabElementCondition(session, tab_container.kind).Get(),
+          session.raw_view_request.Get(),
+          tab_elements.ReleaseAndGetAddressOf())) ||
+      !tab_elements || FAILED(tab_elements->get_Length(&length))) {
+    return tabs;
   }
-  return FindFirstInArray(tab_elements, IsSelected);
+  for (int i = 0; i < length; ++i) {
+    ComPtr<IUIAutomationElement> tab;
+    if (SUCCEEDED(tab_elements->GetElement(i, tab.ReleaseAndGetAddressOf())) &&
+        tab) {
+      tabs.push_back(std::move(tab));
+    }
+  }
+  return tabs;
 }
 
-std::optional<TabHitResult> BuildTabHitResult(const UiaSession& session,
-                                              const TabContainer& tab_container,
-                                              POINT pt,
-                                              bool need_count,
-                                              bool need_close_button) {
-  const auto tab_element =
-      FindFirstInArray(FindTabElements(session, tab_container),
-                       [pt](const ComPtr<IUIAutomationElement>& tab) {
-                         return ContainsPoint(tab, pt);
-                       });
-  if (!tab_element) {
-    return std::nullopt;
-  }
+ComPtr<IUIAutomationElement> FindSelectedTabElement(
+    const UiaSession& session,
+    const TabContainer& tab_container) {
+  const auto tabs = FindRawTabElements(session, tab_container);
+  const auto selected = std::ranges::find_if(tabs, IsSelected);
+  return selected == tabs.end() ? nullptr : *selected;
+}
 
-  int tab_count = 0;
-  if (need_count) {
-    const auto raw_count =
-        CountDescendantsByClassRaw(session, tab_container.element,
-                                   GetTabElementClassName(tab_container.kind));
-    if (!raw_count) {
-      return std::nullopt;
-    }
-    tab_count = *raw_count;
+TabId GetTabId(const ComPtr<IUIAutomationElement>& tab) {
+  TabId id;
+  SAFEARRAY* array = nullptr;
+  if (FAILED(tab->GetRuntimeId(&array)) || !array) {
+    return id;
   }
+  int* data = nullptr;
+  if (SUCCEEDED(SafeArrayAccessData(array, reinterpret_cast<void**>(&data)))) {
+    id.assign(data, data + array->rgsabound[0].cElements);
+    SafeArrayUnaccessData(array);
+  }
+  SafeArrayDestroy(array);
+  return id;
+}
 
-  TabHitResult hit_result;
-  hit_result.tab = tab_element;
-  hit_result.tab_count = need_count ? tab_count : 0;
-  hit_result.on_close_button =
-      need_close_button && IsOnTabCloseButton(session, tab_element, pt);
-  return hit_result;
+TabStrip ReadTabStrip(const UiaSession& session,
+                      const TabContainer& tab_container) {
+  TabStrip strip{.vertical =
+                     tab_container.kind == TabContainerKind::kUnified ||
+                     (tab_container.kind == TabContainerKind::kBrave &&
+                      HasClassName(tab_container.element,
+                                   {L"BraveVerticalTabStripContainerView"}))};
+  for (const auto& tab : FindRawTabElements(session, tab_container)) {
+    strip.tabs.push_back({GetTabId(tab), IsSelected(tab)});
+  }
+  return strip;
 }
 
 // Ancestors of a tab container are all browser chrome, so this climb never
@@ -966,47 +1119,36 @@ ComPtr<IUIAutomationElement> FindRawTabStripRegionAncestor(
   return nullptr;
 }
 
-// Both Brave layouts put the tabs and the localized new-tab button in a
-// BraveHorizontalTabStripRegionView. A fully collapsed sidebar reports empty
-// rectangles, but selection is still available in the raw tree. Keep this
-// lookup separate from the visible rectangles required for mouse hit tests.
-ComPtr<IUIAutomationElement> FindBraveTabRegion(const UiaSession& session,
-                                                HWND hwnd) {
-  return FindShallowDescendantByClasses(
-      session.raw_view_walker.Get(), GetElementFromWindow(session, hwnd),
-      {L"BraveHorizontalTabStripRegionView"}, /*max_visited=*/512);
-}
-
 // The New Tab `TabStripControlButton` sits beside the tab container inside
 // the tab strip region, and anchoring there keeps the search out of the
 // content branch (a window-root search would cross it, issue #270). The
 // fullscreen fallback caches no region, so climb to it in the raw view and
 // search it there.
-std::optional<std::wstring> GetNewTabButtonName(
-    const UiaSession& session,
-    const TabUiCache* ui,
-    const ComPtr<IUIAutomationElement>& brave_region) {
+std::optional<std::wstring> GetNewTabButtonName(const UiaSession& session,
+                                                const TabUiCache& ui) {
   static std::optional<std::wstring> cached_name;
   if (cached_name.has_value()) {
     return cached_name;
   }
 
   ComPtr<IUIAutomationElement> button;
-  if (ui && ui->region) {
-    button = FindFirstDescendant(
-        ui->region, session.class_conditions.tab_strip_control_button);
-  } else {
-    const auto region =
-        ui ? FindRawTabStripRegionAncestor(session, ui->container.element)
-           : brave_region;
-    const auto& condition =
-        ui ? session.class_conditions.tab_strip_control_button
-           : session.class_conditions.brave_new_tab_button;
-    if (!region ||
-        FAILED(region->FindFirstBuildCache(TreeScope_Subtree, condition.Get(),
-                                           session.raw_view_request.Get(),
-                                           button.ReleaseAndGetAddressOf()))) {
+  if (ui.container.kind == TabContainerKind::kBrave) {
+    if (FAILED(ui.container.element->FindFirstBuildCache(
+            TreeScope_Subtree,
+            session.class_conditions.brave_new_tab_button.Get(),
+            session.raw_view_request.Get(), button.ReleaseAndGetAddressOf()))) {
       return std::nullopt;
+    }
+  } else if (ui.region) {
+    button = FindFirstDescendantByClass(
+        ui.region, session.class_conditions.tab_strip_control_button);
+  } else if (const auto region =
+                 FindRawTabStripRegionAncestor(session, ui.container.element)) {
+    if (FAILED(region->FindFirstBuildCache(
+            TreeScope_Subtree,
+            session.class_conditions.tab_strip_control_button.Get(),
+            session.raw_view_request.Get(), button.ReleaseAndGetAddressOf()))) {
+      button = nullptr;
     }
   }
   if (!button) {
@@ -1036,6 +1178,24 @@ ComPtr<IUIAutomationElement> FindBookmarkInAnchor(
       });
 }
 
+// True when the address bar's open suggestions cover `pt`. Chrome 162 draws
+// them inside the browser window, where they leave `BookmarkButton` below them
+// in the tree with its rectangle (issue #162). The frame's own rectangle
+// includes its shadow, which lets clicks through, so test what it holds
+// (chrome/browser/ui/views/omnibox/rounded_omnibox_results_frame.cc).
+bool IsUnderSuggestions(const UiaSession& session,
+                        const ComPtr<IUIAutomationElement>& window_element,
+                        POINT pt) {
+  const auto frame = FindShallowDescendantByClasses(
+      session.control_view_walker.Get(), window_element,
+      {L"RoundedOmniboxResultsFrame"}, /*max_visited=*/32);
+  ComPtr<IUIAutomationElement> suggestions;
+  return frame &&
+         SUCCEEDED(session.control_view_walker->GetFirstChildElement(
+             frame.Get(), suggestions.ReleaseAndGetAddressOf())) &&
+         suggestions && ContainsPoint(suggestions, pt);
+}
+
 // True when `window` hosts web content. WebContents on Windows always carries
 // a `Chrome_RenderWidgetHostHWND` child HWND, kept by Chromium for
 // screen-reader and legacy-trackpad-driver compat
@@ -1063,7 +1223,7 @@ bool WindowHostsWebContent(HWND window) {
 }
 
 // Resolve a bookmark under `pt` without `ElementFromPoint`, mirroring the tab
-// hit-testing approach (see the comment block above `FindTabHitResult`).
+// hit-testing approach (see the comment block above `FindTabAt`).
 // Every scan stays out of web content: the anchored subtrees have no content
 // branch, and the discovery walk is the chrome-only BFS.
 ComPtr<IUIAutomationElement>
@@ -1075,19 +1235,20 @@ FindBookmarkCoveringPoint(const UiaSession& session, HWND window, POINT pt) {
 
   // Main browser window: anchor the scan to `TopContainerView`, the content-
   // free sibling of the page branch. `BookmarkButton` only ever lives in the
-  // bookmark bar beneath it, and the omnibox results popup is mirrored under a
-  // different `BrowserRootView` branch (outside `TopContainerView`), so a
-  // covered `BookmarkButton` is unambiguous -- no narrowing to
-  // `BookmarkBarView` and no former #238 z-order workaround needed. The BFS
-  // (not a root-scoped `FindFirst`) matters on windows that lack
+  // bookmark bar beneath it, so no narrowing to `BookmarkBarView` is needed.
+  // The BFS (not a root-scoped `FindFirst`) matters on windows that lack
   // `TopContainerView`, e.g. undocked DevTools: pre-order `FindFirst` walks
   // the entire renderer tree before failing and switches web-contents
   // accessibility on, the #270 failure mode.
   if (const auto top_container = FindShallowDescendantByClasses(
           session.control_view_walker.Get(), window_element,
-          {L"TopContainerView"}, /*max_visited=*/256)) {
-    return FindBookmarkInAnchor(top_container,
-                                session.class_conditions.bookmark_button, pt);
+          {L"TopContainerView", L"BraveTopContainerView"},
+          /*max_visited=*/256)) {
+    const auto bookmark = FindBookmarkInAnchor(
+        top_container, session.class_conditions.bookmark_button, pt);
+    return bookmark && !IsUnderSuggestions(session, window_element, pt)
+               ? bookmark
+               : nullptr;
   }
 
   // `FindBarHost` is a separate widget positioned from
@@ -1119,6 +1280,19 @@ FindBookmarkCoveringPoint(const UiaSession& session, HWND window, POINT pt) {
                               session.class_conditions.menu_item_view, pt);
 }
 
+// The address bar, found without a look at the page.
+ComPtr<IUIAutomationElement> FindOmnibox(const UiaSession& session,
+                                         HWND window) {
+  IUIAutomationTreeWalker* walker = session.control_view_walker.Get();
+  const auto top_container = FindShallowDescendantByClasses(
+      walker, GetElementFromWindow(session, window),
+      {L"TopContainerView", L"BraveTopContainerView"},
+      /*max_visited=*/256);
+  return FindShallowDescendantByClasses(
+      walker, top_container, {L"OmniboxViewViews", L"BraveOmniboxViewViews"},
+      /*max_visited=*/256);
+}
+
 }  // namespace
 
 // Resolve tabs through the root window's UIA tree instead of via
@@ -1143,11 +1317,9 @@ FindBookmarkCoveringPoint(const UiaSession& session, HWND window, POINT pt) {
 // `IRawElementProviderHwndOverride` upstream to fix this in UIA itself.
 
 // Querying the tab container from the root window via `ElementFromHandle`
-// sidesteps HWND routing; the per-tab `PtInRect` inside `BuildTabHitResult`
-// still rejects clicks that miss every tab.
-std::optional<TabHitResult> FindTabHitResult(POINT pt,
-                                             bool need_count,
-                                             bool need_close_button) {
+// sidesteps HWND routing; the per-tab `PtInRect` still rejects clicks that miss
+// every tab.
+std::optional<TabHit> FindTabAt(POINT pt) {
   UiaSession* session = GetUiaSession();
   if (!session) {
     return std::nullopt;
@@ -1170,18 +1342,35 @@ std::optional<TabHitResult> FindTabHitResult(POINT pt,
     return std::nullopt;
   }
 
-  return BuildTabHitResult(*session, ui->container, pt, need_count,
-                           need_close_button);
+  const auto tab =
+      FindFirstInArray(FindTabElements(*session, ui->container),
+                       [pt](const ComPtr<IUIAutomationElement>& element) {
+                         return ContainsPoint(element, pt);
+                       });
+  if (!tab) {
+    return std::nullopt;
+  }
+  return TabHit{.element = tab,
+                .id = GetTabId(tab),
+                .on_close_button = IsOnTabCloseButton(*session, tab, pt)};
 }
 
-bool SelectTab(const TabHitResult& hit_result) {
-  if (!hit_result.tab) {
-    return false;
+TabClose WhatCloses(HWND hwnd, const TabId& tab) {
+  UiaSession* session = GetUiaSession();
+  RECT region_rect;
+  TabUiCache* ui =
+      session ? GetValidatedTabUi(session, hwnd, &region_rect) : nullptr;
+  if (!ui) {
+    return {};
   }
+  return session->closing_tabs.WhatCloses(ReadTabStrip(*session, ui->container),
+                                          tab, GetTickCount64());
+}
 
+bool SelectTab(const TabHit& hit) {
   ComPtr<IUnknown> pattern;
-  HRESULT hr = hit_result.tab->GetCurrentPattern(
-      UIA_SelectionItemPatternId, pattern.ReleaseAndGetAddressOf());
+  HRESULT hr = hit.element->GetCurrentPattern(UIA_SelectionItemPatternId,
+                                              pattern.ReleaseAndGetAddressOf());
   if (FAILED(hr) || !pattern) {
     DebugLog(L"UIA: tab selection item pattern unavailable");
     return false;
@@ -1197,7 +1386,7 @@ bool SelectTab(const TabHitResult& hit_result) {
 
   BOOL selected = FALSE;
   if (SUCCEEDED(selection_item->get_CurrentIsSelected(&selected)) && selected) {
-    return true;
+    return false;
   }
 
   hr = selection_item->Select();
@@ -1208,27 +1397,57 @@ bool SelectTab(const TabHitResult& hit_result) {
   return true;
 }
 
-std::optional<int> FindTabCount(HWND hwnd) {
+bool IsWindowFullScreen(HWND hwnd) {
+  RECT window_rect;
+  if (!GetWindowRect(hwnd, &window_rect)) {
+    return false;
+  }
+
+  const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  if (!monitor) {
+    return false;
+  }
+
+  MONITORINFO monitor_info = {sizeof(monitor_info)};
+  if (!GetMonitorInfoW(monitor, &monitor_info)) {
+    return false;
+  }
+
+  return window_rect.left == monitor_info.rcMonitor.left &&
+         window_rect.top == monitor_info.rcMonitor.top &&
+         window_rect.right == monitor_info.rcMonitor.right &&
+         window_rect.bottom == monitor_info.rcMonitor.bottom;
+}
+
+std::optional<OpenTabs> FindOpenTabs(HWND hwnd) {
   UiaSession* session = GetUiaSession();
   if (!session) {
     return std::nullopt;
   }
 
   // The rectangle is unused here; the validated resolve proves the cached
-  // container is still alive so the raw count below cannot silently return 0
-  // over a dead element.
+  // container is still alive, so the search below can't find nothing in a dead
+  // element.
   RECT region_rect;
   TabUiCache* ui = GetValidatedTabUi(session, hwnd, &region_rect);
   if (!ui) {
     return std::nullopt;
   }
 
-  // Raw view is required: tabs inside a collapsed tab group are hidden from
-  // control view but still present in the raw tree, and they must be counted so
-  // `keep_tab` does not mistake the last visible tab for the last tab overall.
-  // Scoping the raw traversal to a credible tab container keeps it cheap.
-  return CountDescendantsByClassRaw(*session, ui->container.element,
-                                    GetTabElementClassName(ui->container.kind));
+  std::vector<Tab> tabs = session->closing_tabs.Open(
+      ReadTabStrip(*session, ui->container), GetTickCount64());
+  OpenTabs open_tabs{.count = static_cast<int>(tabs.size())};
+  std::erase_if(tabs, [](const Tab& tab) { return !tab.selected; });
+  if (tabs.size() == 1) {
+    open_tabs.selected = tabs.front().id;
+  }
+  return open_tabs;
+}
+
+void NoteClosingTab(const TabId& tab) {
+  if (UiaSession* session = GetUiaSession()) {
+    session->closing_tabs.Add(tab, GetTickCount64());
+  }
 }
 
 // The wheel path used `IUIAutomation::ElementFromPoint`, whose HWND routing
@@ -1239,26 +1458,23 @@ std::optional<int> FindTabCount(HWND hwnd) {
 // accessibility on. A rectangle test against the cached tab strip region
 // covers the same UI (tabs, new-tab button, grab handle, vertical strip) with
 // no per-tick tree access at all.
-HWND GetTabBarWindowAt(POINT pt) {
+bool IsOnTabBar(POINT pt) {
   UiaSession* session = GetUiaSession();
   if (!session) {
-    return nullptr;
+    return false;
   }
 
   const HWND root = GetChromeRootWindowAt(pt);
   if (!root) {
-    return nullptr;
+    return false;
   }
 
   RECT region_rect;
-  if (GetValidatedTabUi(session, root, &region_rect)) {
-    return PtInRect(&region_rect, pt) ? root : nullptr;
+  if (!GetValidatedTabUi(session, root, &region_rect)) {
+    return false;
   }
 
-  // Read live bounds even during the lookup retry interval. A hidden Brave
-  // sidebar has an empty rectangle until it expands over the page on hover.
-  const auto& region = session->tab_ui_cache.brave_wheel_region;
-  return region && ContainsPoint(region, pt) ? root : nullptr;
+  return PtInRect(&region_rect, pt) != FALSE;
 }
 
 bool IsOnBookmark(POINT pt) {
@@ -1284,35 +1500,20 @@ bool IsOnBookmark(POINT pt) {
   return FindBookmarkCoveringPoint(*session, root, pt) != nullptr;
 }
 
+// Asks the address bar whether it has the focus. The focused element itself can
+// be in the page, and reading one there makes Chrome keep every page's
+// accessibility tree from then on (issue #270). Chrome's focused window can't
+// tell the two apart: it is the browser window either way.
 bool IsOmniboxFocused() {
-  // When focus sits in web content the focused HWND is the renderer's
-  // `Chrome_RenderWidgetHostHWND` child, and resolving UIA focus there reads
-  // renderer nodes -- enough for Chromium to enable web-contents accessibility.
-  // The omnibox is a views control on the top-level window, so a Win32 class
-  // check screens the typing-in-page case out before any UIA call.
-  const HWND focus = GetFocus();
-  std::array<wchar_t, 64> focus_class{};
-  if (!focus ||
-      !GetClassNameW(focus, focus_class.data(),
-                     static_cast<int>(focus_class.size())) ||
-      std::wstring_view(focus_class.data()) == L"Chrome_RenderWidgetHostHWND") {
-    return false;
-  }
-
   const UiaSession* session = GetUiaSession();
-  if (!session) {
+  const HWND focus = GetFocus();
+  if (!session || !focus) {
     return false;
   }
-
-  const auto focused = GetFocusedElement(*session);
-  if (!focused) {
-    return false;
-  }
-
-  // Brave exposes its own subclasses for the address field and suggestions.
-  return HasClassName(focused, {L"OmniboxViewViews", L"OmniboxResultView",
-                                L"BraveOmniboxViewViews",
-                                L"BraveOmniboxResultView"});
+  const auto omnibox = FindOmnibox(*session, GetAncestor(focus, GA_ROOT));
+  BOOL focused = FALSE;
+  return omnibox && SUCCEEDED(omnibox->get_CurrentHasKeyboardFocus(&focused)) &&
+         focused;
 }
 
 // The popup is mirrored in the browser UIA tree. WindowFromPoint may return
@@ -1343,7 +1544,7 @@ OmniboxClick HitTestOmniboxClick(HWND window, POINT down, POINT up) {
           condition.ReleaseAndGetAddressOf()))) {
     return OmniboxClick::kNative;
   }
-  const auto row = FindFirstDescendant(popup, condition);
+  const auto row = FindFirstDescendantByClass(popup, condition);
   if (!HasClassName(row, {L"BraveOmniboxResultView", L"OmniboxResultView"}) ||
       !ContainsPoint(row, down) || !ContainsPoint(row, up)) {
     return OmniboxClick::kNative;
@@ -1373,41 +1574,41 @@ bool IsOnNewTab(HWND hwnd, const std::vector<std::wstring>& extra_tab_names) {
   }
 
   RECT region_rect;
-  const TabUiCache* ui = GetValidatedTabUi(session, hwnd, &region_rect);
-  ComPtr<IUIAutomationElement> brave_region;
-  ComPtr<IUIAutomationElement> selected_tab;
-  if (ui) {
-    selected_tab = FindSelectedTabElement(
-        *session, ui->container.element, GetTabElementScope(ui->container.kind),
-        GetTabElementCondition(*session, ui->container.kind));
-  } else {
-    brave_region = FindBraveTabRegion(*session, hwnd);
-    if (!brave_region) {
+  TabUiCache hidden;
+  TabUiCache* ui = GetValidatedTabUi(session, hwnd, &region_rect);
+  if (!ui) {
+    // Fully hidden Brave sidebars can disappear from the control view.
+    // Keep this raw-view lookup out of the wheel and mouse paths.
+    auto region = FindShallowDescendantByClasses(
+        session->raw_view_walker.Get(), GetElementFromWindow(*session, hwnd),
+        {L"BraveHorizontalTabStripRegionView"}, /*max_visited=*/512);
+    if (!region) {
       return false;
     }
-    selected_tab =
-        FindSelectedTabElement(*session, brave_region, TreeScope_Descendants,
-                               session->class_conditions.brave_tab);
+    hidden.container = TabContainer{region, TabContainerKind::kBrave};
+    ui = &hidden;
   }
+
+  const auto selected_tab = FindSelectedTabElement(*session, ui->container);
   if (!selected_tab) {
+    DebugLog(L"UIA: New Tab check: no selected tab");
     return false;
   }
 
   const auto selected_name =
       GetStringProperty(selected_tab, UIA_NamePropertyId);
   if (!selected_name) {
+    DebugLog(L"UIA: New Tab check: the selected tab has no name");
     return false;
   }
 
-  const auto std_name = GetNewTabButtonName(*session, ui, brave_region);
+  const auto std_name = GetNewTabButtonName(*session, *ui);
   if (std_name) {
-    // Brave may append a memory usage description to the accessible title.
-    if (brave_region) {
-      if (*selected_name == *std_name ||
-          selected_name->starts_with(*std_name + L" - ")) {
-        return true;
-      }
-    } else if (selected_name->contains(*std_name)) {
+    // Brave can append memory usage information to the accessible name.
+    if (ui->container.kind == TabContainerKind::kBrave
+            ? *selected_name == *std_name ||
+                  selected_name->starts_with(*std_name + L" - ")
+            : selected_name->contains(*std_name)) {
       return true;
     }
   }
@@ -1419,5 +1620,44 @@ bool IsOnNewTab(HWND hwnd, const std::vector<std::wstring>& extra_tab_names) {
     }
   }
 
+  DebugLog(
+      L"UIA: New Tab check: the selected tab's name contains neither "
+      L"'{}' nor a new_tab_disable_name",
+      std_name ? *std_name : L"(no New Tab button)");
   return false;
+}
+
+namespace {
+
+std::wstring DescribeWindowAt(HWND hwnd) {
+  if (!hwnd) {
+    return L"no window";
+  }
+  std::array<wchar_t, 64> class_name{};
+  GetClassNameW(hwnd, class_name.data(), static_cast<int>(class_name.size()));
+  const std::wstring_view class_view(class_name.data());
+  if (class_view == L"Chrome_RenderWidgetHostHWND") {
+    return L"";
+  }
+  return L"window " + std::wstring(class_view);
+}
+
+}  // namespace
+
+std::wstring DescribeElementAt(POINT pt) {
+  const HWND hwnd = WindowFromPoint(pt);
+  if (!hwnd || !IsChromeWindow(hwnd)) {
+    return DescribeWindowAt(hwnd);
+  }
+  const UiaSession* session = GetUiaSession();
+  if (!session) {
+    return L"no UI Automation";
+  }
+  ComPtr<IUIAutomationElement> element;
+  if (FAILED(session->automation->ElementFromPoint(
+          pt, element.ReleaseAndGetAddressOf())) ||
+      !element) {
+    return L"no element";
+  }
+  return DescribeAncestors(*session, element);
 }

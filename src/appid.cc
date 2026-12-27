@@ -8,6 +8,8 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <new>
 #include <ranges>
@@ -15,8 +17,9 @@
 #include <string>
 #include <string_view>
 
-#include "detours.h"
-
+#include "chromewindow.h"
+#include "debuglog.h"
+#include "hooks.h"
 #include "utils.h"
 
 // Chrome derives its AppUserModelIDs in chrome/browser/shell_integration_win.cc
@@ -31,6 +34,16 @@
 // list (New window, New Incognito window, ...) all land in one taskbar group.
 
 namespace {
+
+// 64-bit FNV-1a.
+uint64_t Fnv1aHash(std::span<const std::byte> bytes) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (std::byte b : bytes) {
+    hash ^= static_cast<uint64_t>(b);
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
 
 constexpr std::wstring_view kAppIdPrefix = L"ChromePlusNext.";
 const std::wstring& GetCustomAppUserModelID() {
@@ -48,27 +61,12 @@ const std::wstring& GetCustomAppUserModelID() {
   return custom_appid;
 }
 
-// Web app IDs ("<base>._crx_<app id>[.<profile>]", see
-// GenerateApplicationNameFromAppId in
-// chrome/browser/web_applications/web_app_helpers.cc) keep Chrome's value, so
-// each app keeps its own taskbar group and matches the shortcuts Chrome
-// creates for it. Everything else (browser windows of every profile, DevTools,
-// picture-in-picture, `--app=<url>` windows) shares this copy's ID. An
-// `--app=<url>` ID ("<base>.<host>_<path>", GenerateApplicationNameFromURL)
-// has no marker to tell it from a browser ID, and Chrome creates no shortcut
-// for it.
-bool IsWebAppId(std::wstring_view id) {
-  const auto dot = id.find(L'.');
-  return dot != std::wstring_view::npos &&
-         id.substr(dot + 1).starts_with(L"_crx_");
-}
-
 bool IsWebAppId(const PROPVARIANT& pv) {
-  return pv.vt == VT_LPWSTR && pv.pwszVal && IsWebAppId(pv.pwszVal);
+  return pv.vt == VT_LPWSTR && pv.pwszVal && ::IsWebAppId(pv.pwszVal);
 }
 
 LPCWSTR MapAppId(LPCWSTR id) {
-  return id && IsWebAppId(id) ? id : GetCustomAppUserModelID().c_str();
+  return id && ::IsWebAppId(id) ? id : GetCustomAppUserModelID().c_str();
 }
 
 struct PropVariantDeleter {
@@ -394,14 +392,9 @@ HRESULT WINAPI MySHGetPropertyStoreForWindow(HWND hwnd,
 }  // namespace
 
 void SetAppId() {
-  DetourTransactionBegin();
-  DetourUpdateThread(GetCurrentThread());
-  DetourAttach(&RawSetCurrentProcessExplicitAppUserModelID,
-               MySetCurrentProcessExplicitAppUserModelID);
-  DetourAttach(&RawSHGetPropertyStoreForWindow, MySHGetPropertyStoreForWindow);
-  DetourAttach(&RawCoCreateInstance, MyCoCreateInstance);
-  auto status = DetourTransactionCommit();
-  if (status != NO_ERROR) {
-    DebugLog(L"SetAppId failed {}", status);
-  }
+  InstallHooks(L"AppUserModelID",
+               {{RawSetCurrentProcessExplicitAppUserModelID,
+                 MySetCurrentProcessExplicitAppUserModelID},
+                {RawSHGetPropertyStoreForWindow, MySHGetPropertyStoreForWindow},
+                {RawCoCreateInstance, MyCoCreateInstance}});
 }

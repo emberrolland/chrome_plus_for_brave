@@ -6,31 +6,90 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
-#include "detours.h"
-
+#include "aboutpage.h"
 #include "appid.h"
+#include "command_line.h"
 #include "config.h"
+#include "debuglog.h"
+#include "diagnostics.h"
 #include "green.h"
 #include "hijack.h"
+#include "hooks.h"
 #include "hotkey.h"
 #include "inputhook.h"
 #include "keymapping.h"
-#include "pakpatch.h"
 #include "policies.h"
 #include "portable.h"
 #include "tabbookmark.h"
 #include "update.h"
 #include "upgradenotification.h"
+#include "userdatadir.h"
 #include "utils.h"
 #include "version.h"
 
 using Startup = int (*)();
 constexpr DWORD kExitCommandsWaitMs = 3000;
-constexpr DWORD kOwnershipPollMs = 50;
 static std::atomic<bool> should_run_exit_cmd = false;
 Startup ExeMain = nullptr;
 auto RawExitProcess = ExitProcess;
+
+void LaunchCommands(const std::wstring& get_commands, DWORD wait_ms = 0) {
+  auto commands = StringSplit(
+      get_commands,
+      L';');  // Quotes should not be used as they can cause errors with paths
+              // that contain spaces. Since semicolons rarely appear in names
+              // and commands, they are used as delimiters.
+  if (commands.empty()) {
+    return;
+  }
+  const std::wstring comspec = ExpandEnvironmentPath(L"%ComSpec%");
+  std::vector<HANDLE> processes;
+  for (const auto& command : commands) {
+    if (command.empty()) {
+      continue;
+    }
+    std::wstring expanded_path = ExpandEnvironmentPath(command);
+    ReplaceStringInPlace(expanded_path, L"%app%", GetAppDir());
+
+    // `cmd` waits for the program it runs, so waiting for `cmd` while Chrome
+    // runs blocks Chrome and hid IDM's floating bar. See:
+    // https://github.com/Bush2021/chrome_plus/issues/130#issuecomment-2925782726
+    // `CREATE_NO_WINDOW` hides the console that `cmd` and console programs
+    // share, and GUI programs keep their windows. A command that needs a
+    // console opens one with `start "" <command>`. See:
+    // https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags
+    // `/s` stays out: it strips the quotes around a lone path with spaces,
+    // which GetPrivateProfileString has already taken from the INI value. See:
+    // https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd
+    std::wstring command_line = LR"(cmd /d /c ")" + expanded_path + LR"(")";
+    STARTUPINFOW startup_info{.cb = sizeof(STARTUPINFOW)};
+    PROCESS_INFORMATION process_info{};
+    if (::CreateProcessW(comspec.c_str(), command_line.data(), nullptr, nullptr,
+                         FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                         &startup_info, &process_info)) {
+      ::CloseHandle(process_info.hThread);
+      processes.emplace_back(process_info.hProcess);
+      DebugLog(L"Process {}: {}", process_info.dwProcessId, command_line);
+    } else {
+      DebugLog(L"Can't run {}: error {}", command_line, ::GetLastError());
+    }
+  }
+  if (!processes.empty()) {
+    ::WaitForMultipleObjects(static_cast<DWORD>(processes.size()),
+                             processes.data(), TRUE, wait_ms);
+  }
+  for (const HANDLE process : processes) {
+    // A command `cmd` can't find exits with 9009, and one still running past
+    // the wait with `STILL_ACTIVE` (259).
+    DWORD exit_code = 0;
+    if (wait_ms > 0 && ::GetExitCodeProcess(process, &exit_code)) {
+      DebugLog(L"Process {} exit code: {}", ::GetProcessId(process), exit_code);
+    }
+    ::CloseHandle(process);
+  }
+}
 
 void ChromePlus() {
   // Shortcut.
@@ -51,39 +110,12 @@ void ChromePlus() {
   // Install input hooks (must be called after all handlers are registered).
   InstallInputHooks();
 
-  // Patch the pak file.
-  PakPatch();
+  PatchAboutPage();
 
   UpgradeNotification();
 
   // Process the hotkey.
   GetHotkey();
-}
-
-// Returns the ID of the user data directory this process owns as a browser,
-// empty when it doesn't own one yet. `ProcessSingleton::Create` in
-// chrome/browser/process_singleton_win.cc titles a message window with the
-// directory. `base/win/message_window.cc` names the class, which other windows
-// of the process share, but their titles aren't directories.
-std::wstring FindOwnedUserDataDirId() {
-  constexpr wchar_t kWindowClass[] = L"Chrome_MessageWindow";
-  for (HWND window =
-           ::FindWindowExW(HWND_MESSAGE, nullptr, kWindowClass, nullptr);
-       window;
-       window = ::FindWindowExW(HWND_MESSAGE, window, kWindowClass, nullptr)) {
-    DWORD process_id = 0;
-    ::GetWindowThreadProcessId(window, &process_id);
-    if (process_id != ::GetCurrentProcessId()) {
-      continue;
-    }
-    wchar_t title[MAX_PATH] = {};
-    ::GetWindowTextW(window, title, MAX_PATH);
-    std::wstring directory_id = GetDirectoryId(title);
-    if (!directory_id.empty()) {
-      return directory_id;
-    }
-  }
-  return L"";
 }
 
 // Every `--portable` process gets here, including one that only hands its
@@ -97,27 +129,33 @@ std::wstring FindOwnedUserDataDirId() {
 // locks a file inside the directory, which makes every spelling of its path one
 // browser.
 void RunStartupCommands() {
-  if (config.GetLaunchOnStartup().empty() && config.GetLaunchOnExit().empty()) {
+  if (config.launch_on_startup.empty() && config.launch_on_exit.empty()) {
     return;
   }
   std::thread([] {
-    std::wstring directory_id = FindOwnedUserDataDirId();
-    while (directory_id.empty()) {
-      ::Sleep(kOwnershipPollMs);
-      directory_id = FindOwnedUserDataDirId();
-    }
+    const std::wstring directory_id = WaitForOwnedUserDataDirId();
     const std::wstring mutex_name = L"Local\\chrome++-launch-" + directory_id;
     const HANDLE mutex = ::CreateMutexW(nullptr, FALSE, mutex_name.c_str());
     if (!mutex || ::WaitForSingleObject(mutex, INFINITE) == WAIT_FAILED) {
       return;
     }
     should_run_exit_cmd = true;
-    LaunchCommands(config.GetLaunchOnStartup());
+    LaunchCommands(config.launch_on_startup);
     // A mutex goes with the thread that owns it, so this thread has to outlive
     // the browser. Its end abandons the mutex, and the next browser's wait
     // returns WAIT_ABANDONED, which here means only that the holder is gone.
     // https://learn.microsoft.com/en-us/windows/win32/sync/mutex-objects
     ::Sleep(INFINITE);
+  }).detach();
+}
+
+void LogBrowserDetailsOnceOwned() {
+  if (!IsDebugLogEnabled()) {
+    return;
+  }
+  std::thread([] {
+    WaitForOwnedUserDataDirId();
+    LogBrowserDetails();
   }).detach();
 }
 
@@ -129,23 +167,14 @@ void RunStartupCommands() {
 // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess
 DECLSPEC_NORETURN void WINAPI MyExitProcess(UINT exit_code) {
   if (should_run_exit_cmd.exchange(false)) {
-    LaunchCommands(config.GetLaunchOnExit(), kExitCommandsWaitMs);
+    LaunchCommands(config.launch_on_exit, kExitCommandsWaitMs);
   }
   RawExitProcess(exit_code);
 }
 
-void InstallExitHook() {
-  DetourTransactionBegin();
-  DetourUpdateThread(GetCurrentThread());
-  DetourAttach(&RawExitProcess, MyExitProcess);
-  auto status = DetourTransactionCommit();
-  if (status != NO_ERROR) {
-    DebugLog(L"InstallExitHook failed: {}", status);
-  }
-}
-
 void ChromePlusCommand(LPWSTR param) {
-  if (config.IsManagedUpdates() &&
+  LogProcessStart();
+  if (config.managed_updates &&
       GetSwitchValue(param, kFinishUpdateSwitch).has_value()) {
     ExitProcess(FinishUpdate());
   }
@@ -153,8 +182,9 @@ void ChromePlusCommand(LPWSTR param) {
     Portable(param);
   } else {
     ChromePlus();
-    InstallExitHook();
+    InstallHooks(L"Exit", {{RawExitProcess, MyExitProcess}});
     RunStartupCommands();
+    LogBrowserDetailsOnceOwned();
   }
 }
 
@@ -163,22 +193,8 @@ int Loader() {
   LPWSTR param = GetCommandLineW();
   // A switch without a value also means the browser (`GetProcessType` in
   // chrome/install_static/install_util.cc).
-  const std::wstring process_type =
-      GetSwitchValue(param, L"--type").value_or(L"");
-  if (process_type.empty()) {
+  if (GetSwitchValue(param, L"--type").value_or(L"").empty()) {
     ChromePlusCommand(param);
-  } else if (process_type == L"renderer") {
-    // With in-process WebUI resource loading on (V1, crrev.com/c/5868139,
-    // crbug.com/362511750), the browser fills `LocalResourceLoaderConfig`
-    // (content/browser/webui/web_ui_impl.cc) and the renderer materializes
-    // WebUI from its own inherited-handle `resources.pak`
-    // (ui/base/resource/data_pack.cc), not over IPC. So the renderer must
-    // patch that mapping itself to keep the injection from #172. We stopped
-    // forcing V1 off because the field trial enabling
-    // `InitialWebUISyncNavStartToCommit` (crrev.com/c/7778247) then made the
-    // renderer CHECK that config (content/renderer/render_frame_impl.cc) and
-    // crash (#263). Other sub-process types never serve WebUI, so skip them.
-    PakPatch();
   }
 
   // Return to the main function.
@@ -192,13 +208,7 @@ void InstallLoader() {
                        sizeof(MODULEINFO));
   ExeMain = reinterpret_cast<Startup>(mi.EntryPoint);
 
-  DetourTransactionBegin();
-  DetourUpdateThread(GetCurrentThread());
-  DetourAttach(&ExeMain, Loader);
-  auto status = DetourTransactionCommit();
-  if (status != NO_ERROR) {
-    DebugLog(L"InstallLoader failed: {}", status);
-  }
+  InstallHooks(L"Startup", {{ExeMain, Loader}});
 }
 
 __declspec(dllexport) void portable() {}
@@ -206,7 +216,6 @@ __declspec(dllexport) void portable() {}
 BOOL WINAPI DllMain(HINSTANCE hModule, DWORD dwReason, LPVOID pv) {
   if (dwReason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(hModule);
-    hInstance = hModule;
 
     // Maintain the original function of system DLLs.
     LoadSysDll(hModule);

@@ -2,32 +2,34 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "chromewindow.h"
 #include "config.h"
+#include "debuglog.h"
+#include "ini.h"
 #include "inputhook.h"
-#include "utils.h"
+#include "keycombo.h"
+#include "postkey.h"
 
 namespace {
 
 struct KeyMapping {
-  UINT source_vk;
-  UINT source_modifiers;
-  UINT target_vk;
-  UINT target_modifiers;
-  int target_command;
-};
-
-struct TranslateKey {
-  UINT vk = 0;
-  UINT modifiers = 0;
+  KeyCombo source;
+  KeyCombo target;
+  // Set when the mapping runs a Chrome command instead of pressing `target`.
+  int target_command = 0;
+  // The ini entry, for the debug log.
+  const IniEntry* entry;
 };
 
 std::vector<KeyMapping> key_mappings;
-TranslateKey translate_key;
+KeyCombo translate_key;
 
 // Target key-downs that `SendMappedKey` injected and the hook has not seen
 // yet, per virtual key. Matching them against the mappings again would chain
@@ -58,105 +60,129 @@ bool CheckModifiers(UINT modifiers) {
          no_extra_ctrl && no_extra_alt && no_extra_win;
 }
 
-void AddModifierInput(std::vector<INPUT>& inputs, WORD vk, bool key_up) {
-  INPUT input = {};
-  input.type = INPUT_KEYBOARD;
-  input.ki.wVk = vk;
-  input.ki.dwFlags = key_up ? KEYEVENTF_KEYUP : 0;
-  input.ki.dwExtraInfo = GetMagicCode();
-  inputs.emplace_back(input);
+struct ModifierKeys {
+  UINT modifier;
+  WORD left;
+  WORD right;
+};
+constexpr ModifierKeys kModifierKeys[] = {
+    {MOD_CONTROL, VK_LCONTROL, VK_RCONTROL},
+    {MOD_SHIFT, VK_LSHIFT, VK_RSHIFT},
+    {MOD_ALT, VK_LMENU, VK_RMENU},
+    {MOD_WIN, VK_LWIN, VK_RWIN},
+};
+
+std::vector<WORD> GetLeftKeys(UINT modifiers) {
+  std::vector<WORD> keys;
+  for (const auto& [modifier, left, right] : kModifierKeys) {
+    if (modifiers & modifier) {
+      keys.push_back(left);
+    }
+  }
+  return keys;
 }
 
-void SendModifiers(UINT modifiers, bool key_up) {
+// The keys that hold `modifiers` down now. To let go of the left key doesn't
+// release the right one, and to press the left key again for a right one leaves
+// it stuck after the person lets go.
+std::vector<WORD> GetHeldKeys(UINT modifiers) {
+  std::vector<WORD> keys;
+  for (const auto& [modifier, left, right] : kModifierKeys) {
+    if (!(modifiers & modifier)) {
+      continue;
+    }
+    for (const WORD key : {left, right}) {
+      if (::GetAsyncKeyState(key) & 0x8000) {
+        keys.push_back(key);
+      }
+    }
+  }
+  return keys;
+}
+
+void SendModifiers(const std::vector<WORD>& keys, bool key_up) {
   std::vector<INPUT> inputs;
-
-  if (modifiers & MOD_CONTROL) {
-    AddModifierInput(inputs, VK_CONTROL, key_up);
+  for (const WORD key : keys) {
+    INPUT input = {};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = key;
+    input.ki.dwFlags = key_up ? KEYEVENTF_KEYUP : 0;
+    if (key == VK_RCONTROL || key == VK_RMENU || key == VK_LWIN ||
+        key == VK_RWIN) {
+      input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    inputs.emplace_back(input);
   }
-  if (modifiers & MOD_SHIFT) {
-    AddModifierInput(inputs, VK_SHIFT, key_up);
-  }
-  if (modifiers & MOD_ALT) {
-    AddModifierInput(inputs, VK_MENU, key_up);
-  }
-  if (modifiers & MOD_WIN) {
-    AddModifierInput(inputs, VK_LWIN, key_up);
-  }
-
   if (!inputs.empty()) {
     SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
   }
 }
 
-UINT GetAsyncHeldModifiers(UINT modifiers) {
-  UINT held_modifiers = 0;
-  if ((modifiers & MOD_CONTROL) && (GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
-    held_modifiers |= MOD_CONTROL;
-  }
-  if ((modifiers & MOD_SHIFT) && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
-    held_modifiers |= MOD_SHIFT;
-  }
-  if ((modifiers & MOD_ALT) && (GetAsyncKeyState(VK_MENU) & 0x8000)) {
-    held_modifiers |= MOD_ALT;
-  }
-  if ((modifiers & MOD_WIN) && ((GetAsyncKeyState(VK_LWIN) & 0x8000) ||
-                                (GetAsyncKeyState(VK_RWIN) & 0x8000))) {
-    held_modifiers |= MOD_WIN;
-  }
-  return held_modifiers;
-}
-
 void SendMappedKey(const KeyMapping& mapping) {
-  // - to_release: source has but target doesn't (user is holding, need to
-  // release)
+  // - to_release: source has but target doesn't, and the user still holds
   // - to_press: target has but source doesn't (need to press)
-  const UINT to_release = mapping.source_modifiers & ~mapping.target_modifiers;
-  const UINT to_press = mapping.target_modifiers & ~mapping.source_modifiers;
   // Snapshot before SendInput. Injected key-up events update the asynchronous
   // state later, so querying it after injection races the raw input thread.
   // https://devblogs.microsoft.com/oldnewthing/20140213-00/?p=1773
-  const UINT to_restore = GetAsyncHeldModifiers(to_release);
+  const std::vector<WORD> to_release =
+      GetHeldKeys(mapping.source.modifiers & ~mapping.target.modifiers);
+  const std::vector<WORD> to_press =
+      GetLeftKeys(mapping.target.modifiers & ~mapping.source.modifiers);
 
   SendModifiers(to_release, true);
   SendModifiers(to_press, false);
 
-  std::vector<INPUT> inputs;
-  {
-    INPUT input = {};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wVk = static_cast<WORD>(mapping.target_vk);
-    input.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
-    input.ki.dwExtraInfo = GetMagicCode();
-    inputs.emplace_back(input);
-  }
-  {
-    INPUT input = {};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wVk = static_cast<WORD>(mapping.target_vk);
-    input.ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
-    input.ki.dwExtraInfo = GetMagicCode();
-    inputs.emplace_back(input);
+  INPUT press = {};
+  press.type = INPUT_KEYBOARD;
+  press.ki.wVk = static_cast<WORD>(mapping.target.vk);
+  press.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+  INPUT release = press;
+  release.ki.dwFlags |= KEYEVENTF_KEYUP;
+  std::vector<INPUT> inputs = {press, release};
+  // Windows would mark the press as a repeat of the key that the person still
+  // holds, and Chrome ignores a repeated Ctrl+W.
+  if (mapping.source.vk == mapping.target.vk) {
+    inputs.insert(inputs.begin(), release);
   }
   if (SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
                 sizeof(INPUT)) > 0) {
-    ++pending_injected_downs[mapping.target_vk & 0xFF];
+    ++pending_injected_downs[mapping.target.vk & 0xFF];
   }
 
   // Release modifiers we pressed
   SendModifiers(to_press, true);
 
-  // Restore modifiers we released (if user still holding them)
-  SendModifiers(to_restore, false);
+  // Restore modifiers we released
+  SendModifiers(to_release, false);
 }
 
 void ExecuteMappedCommand(const KeyMapping& mapping) {
   // For commands, we need to release source modifiers temporarily
-  const UINT to_release = mapping.source_modifiers;
-  const UINT to_restore = GetAsyncHeldModifiers(to_release);
+  const std::vector<WORD> to_release = GetHeldKeys(mapping.source.modifiers);
 
   SendModifiers(to_release, true);
   ExecuteCommand(mapping.target_command);
-  SendModifiers(to_restore, false);
+  SendModifiers(to_release, false);
+}
+
+// Whether holding the mapped key repeats what it does. Chrome repeats only
+// these commands (`kRepeatableCommandIds` in
+// chrome/browser/ui/accelerator_table.cc). A key that is sent for a repeat
+// looks like a new press to Chrome, so those that open or close tabs and
+// windows would do it over and over.
+bool RepeatsWhileHeld(const KeyMapping& mapping) {
+  if (mapping.target_command != 0) {
+    constexpr int kRepeatableCommands[] = {
+        IDC_FIND_NEXT,           IDC_FIND_PREVIOUS,       IDC_FOCUS_NEXT_PANE,
+        IDC_FOCUS_PREVIOUS_PANE, IDC_MOVE_TAB_NEXT,       IDC_MOVE_TAB_PREVIOUS,
+        IDC_SELECT_NEXT_TAB,     IDC_SELECT_PREVIOUS_TAB, IDC_CYCLE_TO_NEXT_TAB,
+        IDC_CYCLE_TO_PREV_TAB,
+    };
+    return std::ranges::contains(kRepeatableCommands, mapping.target_command);
+  }
+  constexpr UINT kOpenOrCloseKeys[] = {'N', 'T', 'W', VK_F4};
+  return !(mapping.target.modifiers & (MOD_CONTROL | MOD_ALT)) ||
+         !std::ranges::contains(kOpenOrCloseKeys, mapping.target.vk);
 }
 
 bool KeyMappingHandler(WPARAM wParam, LPARAM lParam) {
@@ -171,8 +197,13 @@ bool KeyMappingHandler(WPARAM wParam, LPARAM lParam) {
   }
 
   for (const auto& mapping : key_mappings) {
-    if (wParam == mapping.source_vk &&
-        CheckModifiers(mapping.source_modifiers)) {
+    if (wParam == mapping.source.vk &&
+        CheckModifiers(mapping.source.modifiers)) {
+      if ((HIWORD(lParam) & KF_REPEAT) && !RepeatsWhileHeld(mapping)) {
+        return true;
+      }
+      DebugLog(L"Key mapping {}={}", mapping.entry->first,
+               mapping.entry->second);
       if (mapping.target_command != 0) {
         ExecuteMappedCommand(mapping);
       } else {
@@ -184,12 +215,31 @@ bool KeyMappingHandler(WPARAM wParam, LPARAM lParam) {
   return false;
 }
 
+constexpr UINT_PTR kTranslateTimerId = 0x74724254;  // 'trBT'
+constexpr UINT kTranslatePollMs = 50;
+constexpr ULONGLONG kTranslateWaitMs = 2000;
+ULONGLONG translate_deadline_ticks = 0;
+
+// Starts the translation with the right arrow key once the Translate bubble has
+// the keyboard. It doesn't open on a page that Chrome can't translate, and the
+// page would get the key.
+void CALLBACK TranslateTimerProc(HWND browser, UINT, UINT_PTR event_id, DWORD) {
+  const HWND active = GetActiveWindow();
+  const bool in_bubble =
+      active && active != browser && GetWindow(active, GW_OWNER) == browser;
+  if (!in_bubble && GetTickCount64() < translate_deadline_ticks) {
+    return;
+  }
+  KillTimer(browser, event_id);
+  if (in_bubble) {
+    PostKey(VK_RIGHT, 0);
+  }
+  DebugLog(L"Translate key: {}",
+           in_bubble ? L"started the translation" : L"no bubble opened");
+}
+
 bool TranslateKeyHandler(WPARAM wParam, LPARAM lParam) {
   if (lParam & 0x80000000) {
-    return false;
-  }
-
-  if (translate_key.vk == 0) {
     return false;
   }
 
@@ -197,9 +247,15 @@ bool TranslateKeyHandler(WPARAM wParam, LPARAM lParam) {
     return false;
   }
 
-  ExecuteCommand(IDC_SHOW_TRANSLATE);
-  keybd_event(VK_RIGHT, 0, 0, 0);
-  keybd_event(VK_RIGHT, 0, KEYEVENTF_KEYUP, 0);
+  if (HIWORD(lParam) & KF_REPEAT) {
+    return true;
+  }
+
+  DebugLog(L"Translate key {}: opened Translate", config.translate_key);
+  const HWND browser = GetAncestor(GetForegroundWindow(), GA_ROOTOWNER);
+  ExecuteCommand(IDC_SHOW_TRANSLATE, browser);
+  translate_deadline_ticks = GetTickCount64() + kTranslateWaitMs;
+  SetTimer(browser, kTranslateTimerId, kTranslatePollMs, TranslateTimerProc);
   return true;
 }
 
@@ -215,67 +271,57 @@ int ParseCommand(std::wstring_view str) {
 }
 
 void InitKeyMapping() {
-  const auto& mappings = config.GetKeyMappings();
+  for (const IniEntry& entry : config.keymapping) {
+    const auto& [source, target] = entry;
+    KeyMapping mapping{.entry = &entry};
 
-  for (const auto& [source, target] : mappings) {
-    KeyMapping mapping = {};
-
-    // Pass false for no_repeat since we don't need MOD_NOREPEAT in key mappings
-    UINT source_parsed = ParseHotkeys(source, /*no_repeat=*/false);
-    mapping.source_modifiers = LOWORD(source_parsed);
-    mapping.source_vk = HIWORD(source_parsed);
-
-    if (mapping.source_vk == 0) {
-      DebugLog(L"KeyMapping: Invalid source key '{}'", source);
+    const std::optional<KeyCombo> source_keys = ParseKeyCombo(source);
+    if (!source_keys) {
+      DebugLog(L"Key mapping {}={}: can't read '{}', skipped", source, target,
+               source);
       continue;
     }
+    mapping.source = *source_keys;
 
     if (target.starts_with(L"command:")) {
       std::wstring_view command_str = target;
       command_str.remove_prefix(8);
       mapping.target_command = ParseCommand(command_str);
       if (mapping.target_command == 0) {
-        DebugLog(L"KeyMapping: Invalid command '{}'", target);
+        DebugLog(L"Key mapping {}={}: not a command ID, skipped", source,
+                 target);
         continue;
       }
     } else {
-      UINT target_parsed = ParseHotkeys(target, /*no_repeat=*/false);
-      mapping.target_modifiers = LOWORD(target_parsed);
-      mapping.target_vk = HIWORD(target_parsed);
-
-      if (mapping.target_vk == 0) {
-        DebugLog(L"KeyMapping: Invalid target key '{}'", target);
+      const std::optional<KeyCombo> target_keys = ParseKeyCombo(target);
+      if (!target_keys) {
+        DebugLog(L"Key mapping {}={}: can't read '{}', skipped", source, target,
+                 target);
         continue;
       }
+      mapping.target = *target_keys;
     }
 
     key_mappings.emplace_back(mapping);
-    DebugLog(L"KeyMapping: Loaded {} -> {}", source, target);
   }
 
   if (!key_mappings.empty()) {
     RegisterKeyboardHandler(KeyMappingHandler, HandlerPriority::kHigh);
-    DebugLog(L"KeyMapping: Registered {} mappings", key_mappings.size());
   }
 }
 
 void InitTranslateKey() {
-  const auto& translate_key_str = config.GetTranslateKey();
-  if (translate_key_str.empty()) {
+  if (config.translate_key.empty()) {
     return;
   }
-
-  UINT parsed = ParseHotkeys(translate_key_str, /*no_repeat=*/false);
-  translate_key.modifiers = LOWORD(parsed);
-  translate_key.vk = HIWORD(parsed);
-
-  if (translate_key.vk == 0) {
-    DebugLog(L"TranslateKey: Invalid key '{}'", translate_key_str);
+  const std::optional<KeyCombo> keys = ParseKeyCombo(config.translate_key);
+  if (!keys) {
+    DebugLog(L"Translate key '{}': can't read it, skipped",
+             config.translate_key);
     return;
   }
-
+  translate_key = *keys;
   RegisterKeyboardHandler(TranslateKeyHandler, HandlerPriority::kHigh);
-  DebugLog(L"TranslateKey: Registered '{}'", translate_key_str);
 }
 
 }  // namespace
@@ -285,7 +331,7 @@ bool IsShortcutMapped(UINT key, UINT modifiers) {
     return true;
   }
   for (const auto& mapping : key_mappings) {
-    if (mapping.source_vk == key && mapping.source_modifiers == modifiers) {
+    if (mapping.source.vk == key && mapping.source.modifiers == modifiers) {
       return true;
     }
   }

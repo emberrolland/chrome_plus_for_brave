@@ -18,8 +18,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "chromewindow.h"
 #include "com_initializer.h"
 #include "config.h"
+#include "debuglog.h"
+#include "keycombo.h"
+#include "userdatadir.h"
 #include "utils.h"
 
 namespace {
@@ -44,8 +48,11 @@ BOOL CALLBACK SearchChromeWindow(HWND hwnd, LPARAM lparam) {
   return true;
 }
 
-std::vector<DWORD> GetAppPids() {
+// This browser and the processes it started, one of which plays its sound.
+// Another Chrome that runs is not the one to hide.
+std::vector<DWORD> GetBrowserPids() {
   std::vector<DWORD> pids;
+  const DWORD browser_pid = GetCurrentProcessId();
   const std::wstring exe_name =
       std::filesystem::path(GetExePath()).filename().wstring();
 
@@ -59,7 +66,9 @@ std::vector<DWORD> GetAppPids() {
 
   if (Process32FirstW(snapshot, &pe32)) {
     do {
-      if (_wcsicmp(pe32.szExeFile, exe_name.c_str()) == 0) {
+      if ((pe32.th32ProcessID == browser_pid ||
+           pe32.th32ParentProcessID == browser_pid) &&
+          _wcsicmp(pe32.szExeFile, exe_name.c_str()) == 0) {
         pids.emplace_back(pe32.th32ProcessID);
       }
     } while (Process32NextW(snapshot, &pe32));
@@ -181,19 +190,26 @@ void MuteProcess(const std::vector<DWORD>& pids,
 }
 
 void HideAndShow() {
-  auto chrome_pids = GetAppPids();
+  auto chrome_pids = GetBrowserPids();
   if (!is_hide) {
     original_mute_states.clear();
     EnumWindows(SearchChromeWindow, 0);
     MuteProcess(chrome_pids, true, true);
+    DebugLog(L"Boss key: hid {} windows", hwnd_list.size());
   } else {
+    DebugLog(L"Boss key: showing {} windows", hwnd_list.size());
     for (auto r_iter = hwnd_list.rbegin(); r_iter != hwnd_list.rend();
          ++r_iter) {
+      // Such as a picture-in-picture video.
+      const bool stays_on_top =
+          (GetWindowLongPtrW(*r_iter, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
       ShowWindow(*r_iter, SW_SHOW);
       SetWindowPos(*r_iter, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
       SetForegroundWindow(*r_iter);
-      SetWindowPos(*r_iter, HWND_NOTOPMOST, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE);
+      if (!stays_on_top) {
+        SetWindowPos(*r_iter, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE);
+      }
       SetActiveWindow(*r_iter);
     }
     hwnd_list.clear();
@@ -203,33 +219,40 @@ void HideAndShow() {
   is_hide = !is_hide;
 }
 
-void Hotkey(std::wstring_view keys, HotkeyAction action) {
-  if (keys.empty()) {
+void Hotkey(const std::wstring& keys, HotkeyAction action) {
+  const std::optional<KeyCombo> combo = ParseKeyCombo(keys);
+  if (!combo) {
+    DebugLog(L"Boss key '{}': can't read it, skipped", keys);
     return;
-  } else {
-    UINT flag = ParseHotkeys(keys);
-
-    std::thread th([flag, action]() {
-      RegisterHotKey(nullptr, 0, LOWORD(flag), HIWORD(flag));
-
-      MSG msg;
-      while (GetMessage(&msg, nullptr, 0, 0)) {
-        if (msg.message == WM_HOTKEY) {
-          action();
-        }
-        TranslateMessage(&msg);
-        DispatchMessage(&msg);
-      }
-    });
-    th.detach();
   }
+
+  std::thread([combo = *combo, action, keys] {
+    // A process that hands its command line to the running browser would
+    // fail here against that browser's registration.
+    WaitForOwnedUserDataDirId();
+    // Fails with ERROR_HOTKEY_ALREADY_REGISTERED (1409) when another
+    // program holds the combination.
+    if (!RegisterHotKey(nullptr, 0, combo.modifiers | MOD_NOREPEAT, combo.vk)) {
+      DebugLog(L"Boss key '{}': can't register it, error {}", keys,
+               GetLastError());
+      return;
+    }
+
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+      if (msg.message == WM_HOTKEY) {
+        action();
+      }
+      TranslateMessage(&msg);
+      DispatchMessage(&msg);
+    }
+  }).detach();
 }
 
 }  // anonymous namespace
 
 void GetHotkey() {
-  const auto& boss_key = config.GetBossKey();
-  if (!boss_key.empty()) {
-    Hotkey(boss_key, HideAndShow);
+  if (!config.boss_key.empty()) {
+    Hotkey(config.boss_key, HideAndShow);
   }
 }

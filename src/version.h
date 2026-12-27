@@ -6,11 +6,11 @@
 #endif
 
 #ifndef RELEASE_VER_SUB
-#define RELEASE_VER_SUB 20
+#define RELEASE_VER_SUB 21
 #endif
 
 #ifndef RELEASE_VER_FIX
-#define RELEASE_VER_FIX 2
+#define RELEASE_VER_FIX 0
 #endif
 
 #ifndef RELEASE_VER_PRE_SUFFIX
@@ -26,6 +26,14 @@
   "." TOSTRING(RELEASE_VER_SUB)  \
   "." TOSTRING(RELEASE_VER_FIX)  \
   RELEASE_VER_PRE_SUFFIX
+#endif
+
+#if defined(_M_ARM64)
+#define BUILD_ARCH " (ARM64)"
+#elif defined(_M_X64)
+#define BUILD_ARCH " (64-bit)"
+#else
+#define BUILD_ARCH " (32-bit)"
 #endif
 
 #endif  // CHROME_PLUS_SRC_VERSION_H_

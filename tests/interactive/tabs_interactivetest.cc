@@ -1,0 +1,583 @@
+#include <windows.h>
+
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "chrome_ui.h"
+#include "gtest/gtest.h"
+#include "interactive_test.h"
+
+using namespace std::chrono_literals;
+
+namespace {
+
+class TabsTest : public InteractiveTest {
+ protected:
+  // Whether a New Tab page took the place of the tab `title`, and stays.
+  bool IsReplaced(const std::string& title) {
+    const auto replaced = [&] {
+      const Titles pages = Pages();
+      return pages.size() == 1 && pages.front() != title;
+    };
+    if (!WaitUntil(replaced)) {
+      return false;
+    }
+    std::this_thread::sleep_for(1s);
+    return replaced();
+  }
+};
+
+// Regression: #199
+TEST_F(TabsTest, DoubleClickClosesATab) {
+  Start(L"", {L"One", L"Two", L"Three"});
+  DoubleClick(TabPoint(L"Two"));
+  EXPECT_TRUE(PagesBecome({"One", "Three"}));
+}
+
+// Regression: #280
+TEST_F(TabsTest, DoubleClickCloseLeavesTheNextCaptionClickAlone) {
+  Start(L"", {L"One", L"Two", L"Three"});
+  DoubleClick(TabPoint(L"Two"));
+  ASSERT_TRUE(PagesBecome({"One", "Three"}));
+  // Minimize, restore and close, left to right.
+  const std::vector<RECT> buttons =
+      ui_.FindByClass(window_, L"WindowsCaptionButton");
+  ASSERT_EQ(buttons.size(), 3u);
+  ASSERT_TRUE(::IsZoomed(window_));
+  Click(Center(buttons[1]));
+  EXPECT_TRUE(WaitUntil([&] { return !::IsZoomed(window_); }));
+}
+
+// Regression: #228
+TEST_F(TabsTest, DoubleClickClosesOnlyThatTab) {
+  Start(L"", {L"One", L"Two"});
+  DoubleClick(TabPoint(L"One"));
+  ASSERT_TRUE(PagesBecome({"Two"}));
+  EXPECT_TRUE(PagesStay({"Two"}));
+}
+
+// Regression: #69
+TEST_F(TabsTest, RightClickClosesOnlyThatTab) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n", {L"One", L"Two"});
+  Click(TabPoint(L"Two"), Button::kRight);
+  EXPECT_TRUE(PagesBecome({"One"}));
+  EXPECT_TRUE(PagesStay({"One"}));
+  EXPECT_FALSE(ui_.MenuOpen(pid_, window_));
+}
+
+// Regression: #21
+// Regression: #198
+TEST_F(TabsTest, RightClickClosesATabAfterAWheelSwitch) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n", {L"One", L"Two", L"Three"});
+  Wheel(TabPoint(L"Three"), 1);
+  ASSERT_TRUE(SelectedBecomes(L"Two"));
+  Click(TabPoint(L"One"), Button::kRight);
+  EXPECT_TRUE(PagesBecome({"Three", "Two"}));
+}
+
+// Regression: #250
+// Chrome 162 passes this without the fix too, so it only guards against the
+// bug coming back.
+TEST_F(TabsTest, RightClickClosesATabWithDevToolsOpen) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n", {L"One", L"Two", L"Three"});
+  Press(VK_F12);
+  ASSERT_TRUE(WaitUntil([&] {
+    return devtools_->Call("Target.getTargets")
+        .contains(R"("url":"devtools://)");
+  }));
+  std::this_thread::sleep_for(1s);
+  Click(TabPoint(L"Two"), Button::kRight);
+  EXPECT_TRUE(PagesBecome({"One", "Three"}));
+}
+
+// The second click of a fast pair is a double-click to Windows, and the tabs
+// have moved the next close button under it.
+// Regression: 085aca9 fix: quick clicking on close button triggers double-click
+// close command
+TEST_F(TabsTest, QuickClicksOnCloseButtonsCloseThoseTabs) {
+  // The next button is under the cursor only once the tabs have moved.
+  SetAnimations(false);
+  Start(L"", {L"One", L"Two", L"Three", L"Four"});
+  DoubleClick(CloseButtonPoint(L"One"));
+  EXPECT_TRUE(PagesBecome({"Four", "Three"}));
+}
+
+TEST_F(TabsTest, WheelSwitchesTabs) {
+  Start(L"", {L"One", L"Two", L"Three"});
+  Wheel(TabPoint(L"Two"), 1);
+  EXPECT_TRUE(SelectedBecomes(L"Two"));
+  // One turn of the wheel gets one switch, so the next waits for it to rest.
+  std::this_thread::sleep_for(700ms);
+  Wheel(TabPoint(L"Two"), -1);
+  EXPECT_TRUE(SelectedBecomes(L"Three"));
+}
+
+// Smooth wheels and touchpads turn in small steps. Each once switched a tab.
+TEST_F(TabsTest, WheelSwitchesATabPerNotch) {
+  Start(L"", {L"One", L"Two", L"Three", L"Four", L"Five"});
+  const POINT tab = TabPoint(L"Two");
+  for (int i = 0; i < 8; ++i) {
+    TurnWheel(tab, WHEEL_DELTA / 4);
+  }
+  EXPECT_TRUE(SelectedBecomes(L"Three"));
+  std::this_thread::sleep_for(500ms);
+  EXPECT_TRUE(Selected().starts_with(L"Three"));
+  // What is left of a notch doesn't count towards a later turn.
+  TurnWheel(tab, WHEEL_DELTA * 3 / 4);
+  std::this_thread::sleep_for(1500ms);
+  TurnWheel(tab, WHEEL_DELTA / 4);
+  std::this_thread::sleep_for(500ms);
+  EXPECT_TRUE(Selected().starts_with(L"Three"));
+}
+
+// Chrome++ once sent the switch to the window in front, whoever's it was.
+TEST_F(TabsTest, WheelSwitchesTabsBehindAnotherWindow) {
+  Start(L"", {L"One", L"Two", L"Three"});
+  const POINT tab = TabPoint(L"Two");
+  Press({VK_CONTROL}, 'N');
+  HWND second = nullptr;
+  ASSERT_TRUE(WaitUntil([&] {
+    second = ::GetForegroundWindow();
+    DWORD pid = 0;
+    ::GetWindowThreadProcessId(second, &pid);
+    return pid == pid_ && second != window_ && ui_.Tabs(second).size() == 1;
+  }));
+  RECT rect;
+  ::GetWindowRect(window_, &rect);
+  ::ShowWindow(second, SW_RESTORE);
+  ::SetWindowPos(second, nullptr, rect.left + 100, tab.y + 200, 600, 400,
+                 SWP_NOZORDER);
+  ASSERT_TRUE(WaitUntil([&] {
+    return ::GetAncestor(::WindowFromPoint(tab), GA_ROOT) == window_ &&
+           ::GetForegroundWindow() == second;
+  }));
+  Wheel(tab, 1);
+  EXPECT_TRUE(SelectedBecomes(L"Two"));
+}
+
+// Regression: #108
+TEST_F(TabsTest, WheelWithTheRightButtonSwitchesTabsWithoutAMenu) {
+  Start(L"", {L"One", L"Two", L"Three"});
+  const POINT page = PagePoint();
+  ButtonDown(page, Button::kRight);
+  Wheel(page, 1);
+  ButtonUp(page, Button::kRight);
+  EXPECT_TRUE(SelectedBecomes(L"Two"));
+  std::this_thread::sleep_for(500ms);
+  EXPECT_FALSE(ui_.MenuOpen(pid_, window_));
+}
+
+TEST_F(TabsTest, PartOfAWheelNotchLeavesTheMenuOfTheRightButton) {
+  Start(L"", {L"One", L"Two"});
+  const POINT page = PagePoint();
+  ButtonDown(page, Button::kRight);
+  TurnWheel(page, WHEEL_DELTA / 4);
+  ButtonUp(page, Button::kRight);
+  EXPECT_TRUE(WaitUntil([&] { return ui_.MenuOpen(pid_, window_); }));
+}
+
+TEST_F(TabsTest, HoverSelectsATab) {
+  Start(L"[tabs]\r\nhover_tab=1\r\nhover_tab_delay=200\r\n", {L"One", L"Two"});
+  const POINT one = TabPoint(L"One");
+  MoveTo(one);
+  MoveTo({one.x + 2, one.y});
+  EXPECT_TRUE(SelectedBecomes(L"One"));
+}
+
+// Regression: 49aec73 fix: stop `hover_tab` reverting wheel tab switches
+TEST_F(TabsTest, HoverDoesNotUndoAWheelSwitch) {
+  Start(L"[tabs]\r\nhover_tab=1\r\nhover_tab_delay=200\r\n",
+        {L"One", L"Two", L"Three"});
+  const POINT three = TabPoint(L"Three");
+  Wheel(three, 1);
+  ASSERT_TRUE(SelectedBecomes(L"Two"));
+  // A turn of the wheel nudges the cursor.
+  MoveTo({three.x + 1, three.y});
+  std::this_thread::sleep_for(1s);
+  EXPECT_TRUE(Selected().starts_with(L"Two"));
+}
+
+TEST_F(TabsTest, KeepsTheLastTabOnADoubleClick) {
+  Start(L"", {L"Only"});
+  DoubleClick(TabPoint(L"Only"));
+  EXPECT_TRUE(IsReplaced("Only"));
+}
+
+TEST_F(TabsTest, KeepsTheLastTabOnARightClick) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n", {L"Only"});
+  Click(TabPoint(L"Only"), Button::kRight);
+  EXPECT_TRUE(IsReplaced("Only"));
+}
+
+TEST_F(TabsTest, KeepsTheLastTabOnAMiddleClick) {
+  Start(L"", {L"Only"});
+  Click(TabPoint(L"Only"), Button::kMiddle);
+  EXPECT_TRUE(IsReplaced("Only"));
+}
+
+TEST_F(TabsTest, KeepsTheLastTabOnItsCloseButton) {
+  Start(L"", {L"Only"});
+  Click(CloseButtonPoint(L"Only"));
+  EXPECT_TRUE(IsReplaced("Only"));
+}
+
+// A tab that slides out still looks open to Chrome++, so quick gestures on the
+// last tabs can close the window.
+// Regression: #32
+// Regression: #59
+TEST_F(TabsTest, KeepsTheLastTabOnQuickCtrlW) {
+  Start(L"", {L"Only"});
+  for (int i = 0; i < 3; ++i) {
+    Press({VK_CONTROL}, 'W');
+  }
+  EXPECT_TRUE(IsReplaced("Only"));
+}
+
+// AltGr+W types å on this layout, and AltGr holds down Ctrl.
+TEST_F(TabsTest, AltGrWTypesALetterInTheLastTab) {
+  StartWithUrls(L"", {KeyLogPage()});
+  UseKeyboardLayout(L"00020409");  // United States-International
+  Click(PagePoint());
+  Press({VK_RMENU}, 'W');
+  EXPECT_TRUE(WaitUntil([&] { return Selected().starts_with(L"Keys:å,"); }));
+  EXPECT_TRUE(PagesStay(Pages()));
+}
+
+// Chrome++ once took each repeat of the held key for a press, and replaced the
+// last tab after Chrome had closed the other one.
+TEST_F(TabsTest, HeldCtrlWClosesOneTab) {
+  Start(L"", {L"One", L"Two"});
+  KeyDown(VK_CONTROL);
+  for (int i = 0; i < 10; ++i) {
+    KeyDown('W');
+  }
+  KeyUp('W');
+  KeyUp(VK_CONTROL);
+  EXPECT_TRUE(PagesBecome({"One"}));
+  EXPECT_TRUE(PagesStay({"One"}));
+}
+
+// On a CI runner, Windows once lost track of the held key, and marked the next
+// repeat as a press.
+TEST_F(TabsTest, HeldCtrlWClosesOneTabWhenWindowsForgetsTheKey) {
+  Start(L"", {L"One", L"Two"});
+  KeyDown(VK_CONTROL);
+  KeyDown('W');
+  ASSERT_TRUE(PagesBecome({"One"}));
+  KeyDown('W');
+  const DWORD chrome_thread = ::GetWindowThreadProcessId(window_, nullptr);
+  ASSERT_TRUE(::AttachThreadInput(::GetCurrentThreadId(), chrome_thread, true));
+  BYTE keys[256];
+  EXPECT_TRUE(::GetKeyboardState(keys));
+  keys['W'] = 0;
+  EXPECT_TRUE(::SetKeyboardState(keys));
+  KeyDown('W');
+  std::this_thread::sleep_for(500ms);
+  ::AttachThreadInput(::GetCurrentThreadId(), chrome_thread, false);
+  KeyUp('W');
+  KeyUp(VK_CONTROL);
+  EXPECT_TRUE(PagesStay({"One"}));
+}
+
+// A page that keeps Ctrl+W to itself where Chrome lets it, and counts it in its
+// title. A web terminal, for one, deletes a word with each repeat.
+std::wstring CtrlWPage() {
+  return Page(L"0",
+              L"<script>addEventListener('keydown', e => { if (e.key == 'w') { "
+              L"e.preventDefault(); document.title = +document.title + 1 } "
+              L"})</script>");
+}
+
+TEST_F(TabsTest, HeldCtrlWReachesThePageOfAnAppWindow) {
+  StartWithUrls(L"", {L"--app=" + CtrlWPage()});
+  Click(PagePoint());
+  KeyDown(VK_CONTROL);
+  for (int i = 0; i < 5; ++i) {
+    KeyDown('W');
+  }
+  KeyUp('W');
+  KeyUp(VK_CONTROL);
+  EXPECT_TRUE(PagesBecome({"5"}));
+}
+
+TEST_F(TabsTest, HeldCtrlWReachesThePageInFullscreen) {
+  StartWithUrls(L"", {Page(L"Other"), CtrlWPage()});
+  Click(PagePoint());
+  Press(VK_F11);
+  std::this_thread::sleep_for(2s);
+  KeyDown(VK_CONTROL);
+  for (int i = 0; i < 5; ++i) {
+    KeyDown('W');
+  }
+  KeyUp('W');
+  KeyUp(VK_CONTROL);
+  EXPECT_TRUE(PagesBecome({"5", "Other"}));
+}
+
+// The person still holds W when Chrome gets the one of Ctrl+W.
+TEST_F(TabsTest, CtrlWMappedFromTheSameLetterClosesTabs) {
+  Start(L"[keymapping]\r\nAlt+W=Ctrl+W\r\n", {L"One", L"Two"});
+  Press({VK_MENU}, 'W');
+  ASSERT_TRUE(PagesBecome({"One"}));
+  Press({VK_MENU}, 'W');
+  EXPECT_TRUE(IsReplaced("One"));
+}
+
+// Chrome closes no tab then, but Chrome++ once took the one under the release
+// for closed, and the next Ctrl+W replaced the last tab.
+TEST_F(TabsTest, MiddleClickReleasedOnAnotherTabClosesNone) {
+  Start(L"", {L"One", L"Two"});
+  const POINT one = TabPoint(L"One");
+  ButtonDown(TabPoint(L"Two"), Button::kMiddle);
+  ButtonUp(one, Button::kMiddle);
+  Press({VK_CONTROL}, 'W');
+  ASSERT_TRUE(PagesBecome({"One"}));
+  EXPECT_TRUE(PagesStay({"One"}));
+}
+
+TEST_F(TabsTest, RightClickReleasedOnAnotherTabClosesNone) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n", {L"One", L"Two"});
+  const POINT one = TabPoint(L"One");
+  ButtonDown(TabPoint(L"Two"), Button::kRight);
+  ButtonUp(one, Button::kRight);
+  Press({VK_CONTROL}, 'W');
+  ASSERT_TRUE(PagesBecome({"One"}));
+  EXPECT_TRUE(PagesStay({"One"}));
+}
+
+// The tab under the release is where the pressed one was. Chrome++ once took it
+// for closed, and the next Ctrl+W replaced the other two.
+TEST_F(TabsTest, MiddleClickWhileTheTabsSlideClosesNone) {
+  Start(L"", {L"One", L"Two", L"Three"});
+  Press({VK_CONTROL}, '2');
+  ASSERT_TRUE(SelectedBecomes(L"Two"));
+  const POINT two = TabPoint(L"Two");
+  const std::string targets = devtools_->Call("Target.getTargets");
+  const size_t id =
+      targets.rfind(R"("targetId")", targets.find(R"("title":"One")"));
+  ASSERT_NE(id, std::string::npos);
+  ButtonDown(two, Button::kMiddle);
+  devtools_->Call(
+      "Target.closeTarget",
+      "{\"targetId\":\"" +
+          JsonString(std::string_view(targets).substr(id), "targetId") + "\"}");
+  ASSERT_TRUE(PagesBecome({"Three", "Two"}));
+  ASSERT_TRUE(WaitUntil([&] {
+    const std::optional<Tab> three = ui_.FindTab(window_, L"Three");
+    return three && ::PtInRect(&three->rect, two);
+  }));
+  ButtonUp(two, Button::kMiddle);
+  Press({VK_CONTROL}, 'W');
+  ASSERT_TRUE(PagesBecome({"Three"}));
+  EXPECT_TRUE(PagesStay({"Three"}));
+}
+
+TEST_F(TabsTest, KeepsTheLastTabOnQuickMiddleClicks) {
+  Start(L"", {L"One", L"Two", L"Three"});
+  const POINT one = TabPoint(L"One");
+  for (int i = 0; i < 5; ++i) {
+    Click(one, Button::kMiddle);
+  }
+  EXPECT_TRUE(IsReplaced("Three"));
+}
+
+TEST_F(TabsTest, KeepsTheLastTabOnQuickRightClicks) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n", {L"One", L"Two", L"Three"});
+  const POINT one = TabPoint(L"One");
+  for (int i = 0; i < 5; ++i) {
+    Click(one, Button::kRight);
+  }
+  EXPECT_TRUE(IsReplaced("Three"));
+}
+
+// A vertical tab that is closing ignores clicks. A horizontal one passes them
+// on to the next tab.
+TEST_F(TabsTest, KeepsTheLastVerticalTabOnQuickRightClicks) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n", {L"One", L"Two", L"Three"});
+  Command(kToggleVerticalTabs);
+  std::this_thread::sleep_for(1s);
+  const POINT one = TabPoint(L"One");
+  for (int i = 0; i < 5; ++i) {
+    Click(one, Button::kRight);
+  }
+  EXPECT_TRUE(IsReplaced("Three"));
+}
+
+TEST_F(TabsTest, KeepsTheLastTabOnQuickClicksOnCloseButtons) {
+  Start(L"", {L"One", L"Two"});
+  DoubleClick(CloseButtonPoint(L"One"));
+  // The second click lands on the button of the tab that slides out, which
+  // closes the next tab, or beside it when Chrome has drawn a frame since.
+  EXPECT_TRUE(IsReplaced("One"));
+}
+
+// Chrome++ once took the second of two quick presses for one on the last tab
+// and closed the third tab too.
+TEST_F(TabsTest, QuickCtrlWClosesATabEach) {
+  SetAnimations(false);
+  Start(L"", {L"One", L"Two", L"Three"});
+  Press({VK_CONTROL}, 'W');
+  Press({VK_CONTROL}, 'W');
+  EXPECT_TRUE(PagesBecome({"One"}));
+  EXPECT_TRUE(PagesStay({"One"}));
+}
+
+TEST_F(TabsTest, CtrlWOnATabThatStayedKeepsTheOthers) {
+  Start(L"", {L"Other"});
+  const std::string page = devtools_->OpenTab(Narrow(Page(
+      L"Stay", L"<script>onbeforeunload = e => e.preventDefault()</script>")));
+  ASSERT_TRUE(PagesBecome({"Other", "Stay"}));
+  // Chrome asks only for a page that the person has used.
+  Click(PagePoint());
+  ASSERT_TRUE(WaitUntil([&] {
+    return devtools_->Evaluate(
+               page, "String(navigator.userActivation.hasBeenActive)") ==
+           "true";
+  }));
+  const auto asks = [&] {
+    return std::ranges::any_of(chrome_->Windows(pid_), [&](HWND window) {
+      return !ui_.FindByClass(window, L"MdTextButton").empty();
+    });
+  };
+  for (int i = 0; i < 2; ++i) {
+    Press({VK_CONTROL}, 'W');
+    ASSERT_TRUE(WaitUntil(asks));
+    Press(VK_ESCAPE);
+    ASSERT_TRUE(WaitUntil(std::not_fn(asks)));
+  }
+  EXPECT_TRUE(PagesStay({"Other", "Stay"}));
+  Press({VK_CONTROL}, 'W');
+  ASSERT_TRUE(WaitUntil(asks));
+  Press(VK_RETURN);
+  EXPECT_TRUE(PagesBecome({"Other"}));
+}
+
+// Regression: d96ffd0 fix: directly return false for 'IsNeedKeep' when
+// 'keep_last_tab=0'
+TEST_F(TabsTest, ClosesTheLastTabWithKeepLastTabOff) {
+  Start(L"[tabs]\r\nkeep_last_tab=0\r\n", {L"Only"});
+  Press({VK_CONTROL}, 'W');
+  EXPECT_TRUE(WaitUntil([&] { return chrome_->Browsers().empty(); }));
+}
+
+// Regression: 3b1a555 fix: prevent new tab creation when a tab group is
+// collapsed
+// Regression: 8c7c34a fix: count tabs in collapsed groups via trusted raw-view
+// scan
+TEST_F(TabsTest, TabsInACollapsedGroupCount) {
+  Start(L"", {L"Visible", L"Grouped"});
+  Command(kGroupTab);
+  // The new group asks for its name in a bubble that takes the keyboard.
+  const auto in_front = [&] { return ::GetForegroundWindow() == window_; };
+  ASSERT_TRUE(WaitUntil([&] { return !in_front(); }));
+  ASSERT_TRUE(WaitUntil([&] {
+    Press(VK_ESCAPE);
+    return WaitUntil(in_front, 2s);
+  }));
+  std::this_thread::sleep_for(500ms);
+  const std::vector<RECT> headers = ui_.FindByClass(window_, L"TabGroupHeader");
+  ASSERT_EQ(headers.size(), 1u);
+  Click(Center(headers.front()));
+  ASSERT_TRUE(SelectedBecomes(L"Visible"));
+  ASSERT_TRUE(WaitUntil([&] { return ui_.Tabs(window_).size() == 1; }));
+  DoubleClick(TabPoint(L"Visible"));
+  EXPECT_TRUE(PagesBecome({"Grouped"}));
+}
+
+// Regression: #216
+TEST_F(TabsTest, MuteButtonKeepsTheLastTab) {
+  StartWithUrls(L"", {SoundPage()}, kAllowSound);
+  std::vector<RECT> buttons;
+  ASSERT_TRUE(WaitUntil([&] {
+    buttons = ui_.FindByClass(window_, L"AlertIndicatorButton");
+    return buttons.size() == 1;
+  }));
+  Click(Center(buttons.front()));
+  EXPECT_TRUE(PagesStay({"Sound"}));
+}
+
+// Regression: cc055d3 fix: invalidate tab UI cache on layout toggle
+// Regression: 58d19d2 fix: fix `wheel_tab` on vertical tabs
+// Regression: #220
+// Regression: #275
+TEST_F(TabsTest, GesturesFollowTheTabsToTheSideAndBack) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n",
+        {L"One", L"Two", L"Three", L"Four", L"Five"});
+  DoubleClick(TabPoint(L"One"));
+  ASSERT_TRUE(PagesBecome({"Five", "Four", "Three", "Two"}));
+
+  const auto vertical = [&] {
+    const std::optional<Tab> two = ui_.FindTab(window_, L"Two");
+    const std::optional<Tab> three = ui_.FindTab(window_, L"Three");
+    return two && three && two->rect.left == three->rect.left &&
+           two->rect.top != three->rect.top;
+  };
+  Command(kToggleVerticalTabs);
+  ASSERT_TRUE(WaitUntil(vertical));
+  std::this_thread::sleep_for(1s);
+  Wheel(TabPoint(L"Five"), -1);
+  EXPECT_TRUE(SelectedBecomes(L"Three"));
+  DoubleClick(TabPoint(L"Two"));
+  EXPECT_TRUE(PagesBecome({"Five", "Four", "Three"}));
+  Click(TabPoint(L"Three"), Button::kRight);
+  EXPECT_TRUE(PagesBecome({"Five", "Four"}));
+
+  Command(kToggleVerticalTabs);
+  ASSERT_TRUE(
+      WaitUntil([&] { return !vertical() && ui_.Tabs(window_).size() == 2; }));
+  std::this_thread::sleep_for(1s);
+  DoubleClick(TabPoint(L"Four"));
+  EXPECT_TRUE(PagesBecome({"Five"}));
+}
+
+// Chrome++ once didn't see pinned vertical tabs, and Ctrl+W on one closed the
+// tab beside it.
+TEST_F(TabsTest, PinnedVerticalTabsCount) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n", {L"One", L"Two", L"Three"});
+  Command(kPinTab);
+  Command(kToggleVerticalTabs);
+  std::this_thread::sleep_for(1s);
+  // The pinned tab is the first.
+  Press({VK_CONTROL}, '2');
+  ASSERT_TRUE(SelectedBecomes(L"One"));
+  Press({VK_CONTROL}, 'W');
+  ASSERT_TRUE(PagesBecome({"Three", "Two"}));
+  Click(PinnedTabPoint(L"Three"));
+  ASSERT_TRUE(SelectedBecomes(L"Three"));
+  // Chrome wants the keys twice for a pinned tab.
+  Press({VK_CONTROL}, 'W');
+  EXPECT_TRUE(PagesStay({"Three", "Two"}));
+  Click(PinnedTabPoint(L"Three"), Button::kRight);
+  EXPECT_TRUE(PagesBecome({"Two"}));
+}
+
+// Regression: #157
+// Regression: #187
+// Regression: 499809b fix: fix cold tab UI lookup while find-in-page bar is
+// open
+TEST_F(TabsTest, FindBarKeepsTabGestures) {
+  Start(L"[tabs]\r\nright_click_close=1\r\n", {L"One", L"Two", L"Three"});
+  // UI Automation sees no tabs while the find bar has focus, and the find bar
+  // doesn't move them.
+  const POINT one = TabPoint(L"One");
+  const POINT two = TabPoint(L"Two");
+  const std::optional<RECT> find = OpenFindBar(L"Three");
+  ASSERT_TRUE(find);
+  // Selecting the text in the find bar is not a tab gesture.
+  DoubleClick(Center(*find));
+  EXPECT_TRUE(PagesStay({"One", "Three", "Two"}));
+  DoubleClick(two);
+  EXPECT_TRUE(PagesBecome({"One", "Three"}));
+  Click(one, Button::kRight);
+  EXPECT_TRUE(PagesBecome({"Three"}));
+  // Chrome++ first looked for the tabs with the find bar open.
+  EXPECT_TRUE(chrome_->DebugLog().contains("found with the find bar open"));
+}
+
+}  // namespace

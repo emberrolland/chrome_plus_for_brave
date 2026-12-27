@@ -4,10 +4,8 @@
 
 #include <shlwapi.h>
 
-#include "detours.h"
-
 #include "config.h"
-#include "utils.h"
+#include "hooks.h"
 
 namespace {
 
@@ -42,17 +40,9 @@ LSTATUS APIENTRY MyRegOpenKeyExW(HKEY hKey,
 }  // namespace
 
 void IgnorePolicies() {
-  if (!config.IsIgnorePolicies()) {
+  if (!config.ignore_policies) {
     return;
   }
 
-  DetourTransactionBegin();
-  DetourUpdateThread(GetCurrentThread());
-  DetourAttach(&RawRegOpenKeyExW, MyRegOpenKeyExW);
-  auto status = DetourTransactionCommit();
-  if (status != NO_ERROR) {
-    DebugLog(L"IgnorePolicies failed: {}", status);
-  } else {
-    DebugLog(L"IgnorePolicies enabled.");
-  }
+  InstallHooks(L"Policy", {{RawRegOpenKeyExW, MyRegOpenKeyExW}});
 }

@@ -83,12 +83,6 @@ if(CHROME_PLUS_EFFECTIVE_BUILD_VERSION)
   endif()
 endif()
 
-option(
-  CHROME_PLUS_USE_VC_LTL
-  "Use VC-LTL for optimized configurations"
-  OFF
-)
-
 add_compile_definitions(
   UNICODE
   _UNICODE
@@ -126,63 +120,35 @@ else()
   target_sources(detours PRIVATE detours/src/disolarm64.cpp)
 endif()
 
-add_library(mini_gzip STATIC
-  mini_gzip/miniz.c
-  mini_gzip/mini_gzip.c
-)
-
-target_include_directories(mini_gzip PUBLIC mini_gzip)
-target_compile_options(mini_gzip PRIVATE
-  $<$<COMPILE_LANG_AND_ID:C,MSVC>:/wd5287>
-  $<$<COMPILE_LANG_AND_ID:C,MSVC>:/wd4267>
-)
-
-file(GLOB ZSTD_SOURCES CONFIGURE_DEPENDS
-  zstd/lib/common/*.c
-  zstd/lib/compress/*.c
-  zstd/lib/decompress/*.c
-)
-add_library(zstd STATIC ${ZSTD_SOURCES})
-
-target_include_directories(zstd PUBLIC zstd/lib)
-# Trimmed to what the pak patch uses: decoding Chrome's resources and
-# re-encoding one at level 15, which runs only the btlazy2 strategy. The
-# remaining options drop alternative code paths that exist only for speed.
-target_compile_definitions(zstd PRIVATE
-  ZSTD_DISABLE_ASM
-  ZSTD_LEGACY_SUPPORT=0
-  ZSTD_TRACE=0
-  ZSTD_NO_INLINE
-  ZSTD_STRIP_ERROR_STRINGS
-  DYNAMIC_BMI2=0
-  HUF_FORCE_DECOMPRESS_X1
-  ZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT
-  ZSTD_EXCLUDE_DFAST_BLOCK_COMPRESSOR
-  ZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR
-  ZSTD_EXCLUDE_LAZY_BLOCK_COMPRESSOR
-  ZSTD_EXCLUDE_LAZY2_BLOCK_COMPRESSOR
-  ZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR
-  ZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR
-)
-
 add_library(chrome_plus SHARED
+  src/aboutpage.cc
   src/appid.cc
   src/chrome++.cc
   src/chrome++.rc
+  src/chromewindow.cc
+  src/command_line.cc
   src/config.cc
+  src/debuglog.cc
+  src/diagnostics.cc
   src/green.cc
   src/hijack.cc
+  src/hooks.cc
   src/hotkey.cc
+  src/hovertab.cc
+  src/ini.cc
   src/inputhook.cc
+  src/keycombo.cc
   src/keymapping.cc
-  src/pakfile.cc
-  src/pakpatch.cc
+  src/localepak.cc
   src/policies.cc
   src/portable.cc
+  src/postkey.cc
   src/tabbookmark.cc
+  src/tabstrip.cc
   src/uia.cc
   src/update.cc
   src/upgradenotification.cc
+  src/userdatadir.cc
   src/utils.cc
 )
 
@@ -218,8 +184,6 @@ target_link_libraries(chrome_plus PRIVATE
   onecore
   propsys
   detours
-  mini_gzip
-  zstd
 )
 
 target_link_options(chrome_plus PRIVATE
@@ -227,39 +191,98 @@ target_link_options(chrome_plus PRIVATE
   LINKER:/MANIFEST:NO
 )
 
+# The Hybrid CRT: the Universal CRT comes from Windows 10, and only the rest of
+# the runtime, which Windows lacks, is linked in.
+# https://github.com/microsoft/WindowsAppSDK/blob/main/docs/Coding-Guidelines/HybridCRT.md
+target_link_options(chrome_plus PRIVATE
+  $<$<NOT:$<CONFIG:Debug>>:LINKER:/NODEFAULTLIB:libucrt.lib>
+  $<$<NOT:$<CONFIG:Debug>>:LINKER:/DEFAULTLIB:ucrt.lib>
+)
+# Drops the STL's SSE and AVX2 searches, about 20 KB that only long inputs gain
+# from.
+target_compile_definitions(chrome_plus PRIVATE _USE_STD_VECTOR_ALGORITHMS=0)
+
 set_target_properties(chrome_plus PROPERTIES OUTPUT_NAME version)
 
 set_property(
-  TARGET detours mini_gzip zstd chrome_plus
+  TARGET detours chrome_plus
   PROPERTY INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL TRUE
 )
 
-if(CHROME_PLUS_USE_VC_LTL)
-  include(FetchContent)
-  FetchContent_Declare(
-    vc_ltl
-    URL
-      "https://github.com/Chuyu-Team/VC-LTL5/releases/download/v5.3.1/VC-LTL-Binary.7z"
-    URL_HASH
-      "SHA256=7a18799ed3aa84a225610a5447a56bc534c5c98ccb8dec05caba0e3f633431ad"
-  )
-  FetchContent_MakeAvailable(vc_ltl)
+# `build test` builds and runs the tests; other builds leave them out.
+set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+add_subdirectory(googletest EXCLUDE_FROM_ALL)
+# GoogleTest sets its own flags, which conflict with this project's.
+set_property(TARGET gtest gtest_main PROPERTY COMPILE_OPTIONS "")
 
-  set(VC_LTL_EnableCMakeInterface ON)
-  if(CHROME_PLUS_ARCH STREQUAL "x86")
-    set(LTLPlatform Win32)
-  else()
-    set(LTLPlatform "${CHROME_PLUS_ARCH}")
-  endif()
-  if(CHROME_PLUS_ARCH STREQUAL "arm64")
-    set(WindowsTargetPlatformMinVersion 10.0.10240.0)
-  else()
-    set(WindowsTargetPlatformMinVersion 6.0.6000.0)
-  endif()
+add_executable(chrome_plus_tests EXCLUDE_FROM_ALL
+  src/command_line.cc
+  src/keycombo.cc
+  src/localepak.cc
+  src/tabstrip.cc
+  src/utils.cc
+  tests/appid_test.cc
+  tests/command_line_test.cc
+  tests/keycombo_test.cc
+  tests/localepak_test.cc
+  tests/tabstrip_test.cc
+)
+target_include_directories(chrome_plus_tests PRIVATE src)
+target_link_libraries(chrome_plus_tests PRIVATE
+  gtest_main
+  shell32
+)
 
-  include("${vc_ltl_SOURCE_DIR}/VC-LTL helper for cmake.cmake")
-  target_link_libraries(
-    chrome_plus
-    PRIVATE "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:VC_LTL>"
+# What the tests that start Chrome share.
+add_library(chrome_plus_test_support STATIC EXCLUDE_FROM_ALL
+  src/command_line.cc
+  tests/support/chrome_test.cc
+  tests/support/devtools.cc
+  tests/support/test_chrome.cc
+)
+target_include_directories(chrome_plus_test_support PUBLIC src tests/support)
+target_link_libraries(chrome_plus_test_support PUBLIC
+  gtest_main
+  shell32
+  winhttp
+)
+
+add_executable(chrome_plus_browser_tests EXCLUDE_FROM_ALL
+  tests/browser/about_page_browsertest.cc
+  tests/browser/launcher_browsertest.cc
+  tests/browser/portable_browsertest.cc
+  tests/browser/update_browsertest.cc
+)
+target_link_libraries(chrome_plus_browser_tests PRIVATE
+  chrome_plus_test_support
+  crypt32
+  detours
+  ole32
+)
+
+add_executable(chrome_plus_interactive_tests EXCLUDE_FROM_ALL
+  tests/interactive/chrome_ui.cc
+  tests/interactive/interactive_test.cc
+  tests/interactive/keys_interactivetest.cc
+  tests/interactive/open_in_new_tab_interactivetest.cc
+  tests/interactive/page_interactivetest.cc
+  tests/interactive/policies_interactivetest.cc
+  tests/interactive/tabs_interactivetest.cc
+)
+target_link_libraries(chrome_plus_interactive_tests PRIVATE
+  chrome_plus_test_support
+  dwmapi
+  ole32
+  oleaut32
+)
+
+# Both install what a release ships: the version.dll built beside them and
+# chrome++.ini.
+foreach(tests chrome_plus_browser_tests chrome_plus_interactive_tests)
+  add_dependencies(${tests} chrome_plus)
+  add_custom_command(TARGET ${tests} POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+      "${CMAKE_SOURCE_DIR}/src/chrome++.ini" "$<TARGET_FILE_DIR:${tests}>"
   )
-endif()
+endforeach()

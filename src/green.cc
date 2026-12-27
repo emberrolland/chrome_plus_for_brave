@@ -4,10 +4,8 @@
 
 #include <processthreadsapi.h>
 
-#include "detours.h"
-
 #include "config.h"
-#include "utils.h"
+#include "hooks.h"
 
 namespace {
 
@@ -66,9 +64,15 @@ BOOL WINAPI MyUpdateProcThreadAttribute(
       cbSize >= sizeof(DWORD64)) {
     // https://source.chromium.org/chromium/chromium/src/+/main:sandbox/win/src/process_mitigations.cc;l=362;drc=4c2fec5f6699ffeefd93137d2bf8c03504c6664c
     PDWORD64 policy_value_1 = &(static_cast<PDWORD64>(lpValue))[0];
+    // This DLL has nothing to do in a child process, and one that allows only
+    // Microsoft's DLLs can't load it. The child still needs the import that
+    // loads it into the browser, so Windows' DLL of the same name takes its
+    // place: version.dll, or the lz32.dll setdll adds.
     *policy_value_1 &= ~static_cast<DWORD64>(
-        PROCESS_CREATION_MITIGATION_POLICY_BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON);
-    if (config.IsWin32K()) {
+        PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_MASK);
+    *policy_value_1 |= static_cast<DWORD64>(
+        PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON);
+    if (config.win32k) {
       *policy_value_1 &= ~static_cast<DWORD64>(
           PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON);
     }
@@ -120,23 +124,13 @@ MyCryptUnprotectData(_In_ DATA_BLOB* pDataIn,
 }  // namespace
 
 void MakeGreen() {
-  auto RawGetComputerNameW = GetComputerNameW;
+  static auto RawGetComputerNameW = GetComputerNameW;
 
-  DetourTransactionBegin();
-  DetourUpdateThread(GetCurrentThread());
-
-  // kernel32.dll
-  DetourAttach(&RawGetComputerNameW, FakeGetComputerName);
-  DetourAttach(&RawGetVolumeInformationW, FakeGetVolumeInformation);
-  DetourAttach(&RawUpdateProcThreadAttribute, MyUpdateProcThreadAttribute);
-
-  // components/os_crypt/os_crypt_win.cc
-  // crypt32.dll
-  DetourAttach(&RawCryptProtectData, MyCryptProtectData);
-  DetourAttach(&RawCryptUnprotectData, MyCryptUnprotectData);
-
-  auto status = DetourTransactionCommit();
-  if (status != NO_ERROR) {
-    DebugLog(L"MakeGreen failed: {}", status);
-  }
+  // The last two are for components/os_crypt/os_crypt_win.cc.
+  InstallHooks(L"Portable",
+               {{RawGetComputerNameW, FakeGetComputerName},
+                {RawGetVolumeInformationW, FakeGetVolumeInformation},
+                {RawUpdateProcThreadAttribute, MyUpdateProcThreadAttribute},
+                {RawCryptProtectData, MyCryptProtectData},
+                {RawCryptUnprotectData, MyCryptUnprotectData}});
 }
